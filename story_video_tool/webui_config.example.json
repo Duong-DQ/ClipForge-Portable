@@ -1,0 +1,46 @@
+{
+  "project_dir": "D:\\du-an-video",
+  "draft_name": "",
+  "story": "",
+  "story_title": "",
+  "auto_split": true,
+  "script_source": "",
+  "prompt_extra": "",
+  "group_by_story": true,
+  "output_dir": "",
+  "ratio": "9:16",
+  "fit": "crop",
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "parts": {
+    "enabled": false,
+    "count": 0,
+    "seconds": 60,
+    "cps": 14.0
+  },
+  "zoom_start": 1.0,
+  "zoom_end": 1.1,
+  "replace": true,
+  "llm": {
+    "enabled": false,
+    "base_url": "",
+    "api_key": "",
+    "model": "",
+    "scene_count": 0
+  },
+  "tts": {
+    "enabled": false,
+    "base_url": "http://127.0.0.1:9880",
+    "ref_audio": "",
+    "prompt_text": "",
+    "text_lang": "auto",
+    "prompt_lang": "vi"
+  },
+  "image": {
+    "enabled": false,
+    "base_url": "http://127.0.0.1:8188",
+    "workflow_file": "",
+    "seed": 0
+  }
+}

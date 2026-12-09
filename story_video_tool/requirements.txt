@@ -1,0 +1,7 @@
+# Đã test trên Python 3.13.5 / Windows 11
+pyJianYingDraft==0.3.1
+pymediainfo==7.0.1
+uiautomation==2.0.29
+comtypes==1.5.0
+# Tùy chọn: vẽ ảnh tạm có số cảnh + lời thoại cho chế độ thử nhanh (thiếu thì dùng ảnh màu trơn)
+Pillow>=10

@@ -1,0 +1,35 @@
+BẮT ĐẦU TẠI ĐÂY (máy mới)
+=======================
+
+1. Cài Python 3.10 trở lên (nhớ tick "Add python.exe to PATH").
+   Kiểm tra: mở Command Prompt, gõ  python --version
+
+2. Giải nén file zip này, ví dụ vào  D:\story_video_tool
+
+3. Mở Command Prompt tại thư mục đó rồi cài thư viện:
+       python -m pip install -r requirements.txt
+
+4. (khuyến nghị) Cài ffmpeg để render MP4 xem trước:
+       winget install Gyan.FFmpeg
+   Kiểm tra: ffmpeg -version
+
+5. Chạy giao diện web:
+       python webui.py
+   Trình duyệt tự mở http://127.0.0.1:8686
+
+6. Trong giao diện, sửa 3 đường dẫn cho đúng máy này:
+   - "Thư mục dự án"        -> thư mục CHA chứa các truyện, ví dụ D:\du-an-video
+   - "File mẫu giọng .wav"  -> file 5-10 giây giọng của bạn (cho GPT-SoVITS)
+   - "File workflow (.json)"-> workflow dạng API của ComfyUI (để vẽ ảnh)
+
+7. Thử nhanh không cần AI, không cần CapCut:
+   bấm "Tạo dự án mẫu"  ->  "Tạo media tạm"  ->  "Bắt đầu"
+   ->  bấm "Render MP4 xem trước" để xem kết quả.
+
+8. Khi CapCut PC đã cài: mở CapCut một lần (tạo 1 draft bất kỳ) rồi đóng lại,
+   sau đó để trống ô "Thư mục xuất draft" — tool sẽ ghi thẳng vào thư mục
+   dự án của CapCut.
+
+Chi tiết đầy đủ: xem README.md (mục 0, 1.5, 1.6).
+Lưu ý: đừng copy file webui_config.json từ máy cũ — tool sẽ tự tạo cấu hình
+mới theo máy này (webui_config.example.json chỉ là mẫu tham khảo).
