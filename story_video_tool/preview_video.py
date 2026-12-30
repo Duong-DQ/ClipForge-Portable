@@ -40,6 +40,16 @@ def find_media(folder: Path, idx: int, exts: tuple, extra=()) -> Path:
     die(f"Khong tim thay file cua canh {idx} trong {folder} (da thu {', '.join(exts)}).")
 
 
+def find_media_opt(folder: Path, idx: int, exts: tuple, extra=()):
+    names = [f"{idx:02d}", f"{idx}"] + [f"{p}{idx:02d}" for p in extra] + [f"{p}{idx}" for p in extra]
+    for stem in names:
+        for ext in exts:
+            f = folder / f"{stem}{ext}"
+            if f.is_file():
+                return f
+    return None
+
+
 def duration(ffprobe: str, path: Path) -> float:
     out = subprocess.run(
         [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
@@ -51,7 +61,7 @@ def duration(ffprobe: str, path: Path) -> float:
         die(f"Khong doc duoc thoi luong: {path}")
 
 
-def render_scene(ffmpeg: str, img: Path, audio: Path, out: Path, dur: float,
+def render_scene(ffmpeg: str, img: Path, audio, out: Path, dur: float,
                  w: int, h: int, fps: int, z0: float, z1: float, fit: str = "crop") -> None:
     frames = max(1, int(round(dur * fps)))
     delta = (z1 - z0) / frames
@@ -75,18 +85,18 @@ def render_scene(ffmpeg: str, img: Path, audio: Path, out: Path, dur: float,
         f":d={frames}:s={w}x{h}:fps={fps},"
         f"format=yuv420p"
     )
-    cmd = [
-        ffmpeg, "-y", "-loglevel", "error",
-        "-loop", "1", "-i", str(img),
-        "-i", str(audio),
-        "-filter_complex", f"[0:v]{vf}[v]",
-        "-map", "[v]", "-map", "1:a",
+    cmd = [ffmpeg, "-y", "-loglevel", "error", "-loop", "1", "-i", str(img)]
+    if audio is not None:
+        cmd += ["-i", str(audio)]
+        maps = ["-map", "[v]", "-map", "1:a"]
+        acodec = ["-c:a", "aac", "-b:a", "128k", "-ar", "44100"]
+    else:
+        maps = ["-map", "[v]"]
+        acodec = []
+    cmd += ["-filter_complex", f"[0:v]{vf}[v]"] + maps + [
         "-t", f"{dur:.3f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
-        "-movflags", "+faststart",
-        str(out),
-    ]
+    ] + acodec + ["-movflags", "+faststart", str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         die(f"ffmpeg loi o canh {out.name}: {r.stderr.strip()[:400]}")
@@ -103,6 +113,12 @@ def main() -> None:
     ap.add_argument("--zoom-end", type=float, default=1.10)
     ap.add_argument("--fit", choices=("crop", "pad"), default="crop",
                     help="crop = lap day khung, cat mep anh; pad = giu nguyen anh, them vien den")
+    ap.add_argument("--cps", type=float, default=14.0,
+                    help="Toc do doc uoc luong (ky tu/giay) khi KHONG co audio")
+    ap.add_argument("--min-scene-sec", type=float, default=2.0,
+                    help="Thoi luong toi thieu moi canh khi uoc tinh theo chu (giay)")
+    ap.add_argument("--scene-sec", type=float, default=0.0,
+                    help="Co dinh thoi luong moi canh (giay); 0 = uoc tinh theo ky tu")
     ap.add_argument("--keep", action="store_true", help="giu cac file tam")
     args = ap.parse_args()
 
@@ -119,18 +135,40 @@ def main() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True, exist_ok=True)
 
+    def scene_seconds(text: str) -> float:
+        if args.scene_sec and args.scene_sec > 0:
+            return float(args.scene_sec)
+        cps = args.cps if args.cps > 0 else 14.0
+        return max(float(args.min_scene_sec), len(text) / cps)
+
+    # Thu thap media tung canh; audio la tuy chon
+    items = []
+    for idx in range(1, len(scenes) + 1):
+        img = find_media(pdir / "images", idx, IMAGE_EXT)
+        aud = find_media_opt(pdir / "audio", idx, AUDIO_EXT)
+        text = str(scenes[idx - 1].get("text", "")) if isinstance(scenes[idx - 1], dict) else ""
+        items.append((idx, img, aud, text))
+
     ffmpeg, ffprobe = tool("ffmpeg"), tool("ffprobe")
+    # Concat (stream copy) can moi segment cung so stream -> quyet dinh ca bo co audio hay khong
+    audio_mode = bool(items) and all(it[2] is not None for it in items)
+    if not audio_mode:
+        print("[preview] Khong co du audio -> render video im lang, do dai moi canh uoc tinh theo chu.")
+
     total = 0.0
     listfile = tmp / "list.txt"
     lines = []
-    for idx in range(1, len(scenes) + 1):
-        img = find_media(pdir / "images", idx, IMAGE_EXT)
-        aud = find_media(pdir / "audio", idx, AUDIO_EXT)
-        dur = duration(ffprobe, aud)
+    for idx, img, aud, text in items:
+        if audio_mode:
+            dur = duration(ffprobe, aud)
+            audio_in = aud
+        else:
+            dur = scene_seconds(text)
+            audio_in = None
         total += dur
         seg = tmp / f"seg_{idx:03d}.mp4"
-        print(f"[{idx}/{len(scenes)}] {img.name} + {aud.name} -> {dur:.3f}s")
-        render_scene(ffmpeg, img, aud, seg, dur, args.width, args.height, args.fps,
+        print(f"[{idx}/{len(items)}] {img.name} + {'audio' if audio_in else 'im lang'} -> {dur:.3f}s")
+        render_scene(ffmpeg, img, audio_in, seg, dur, args.width, args.height, args.fps,
                      args.zoom_start, args.zoom_end, args.fit)
         lines.append(f"file '{seg.as_posix()}'")
     listfile.write_text("\n".join(lines), encoding="utf-8")

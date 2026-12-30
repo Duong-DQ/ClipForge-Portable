@@ -51,6 +51,19 @@ NAME_PATTERNS = ("{i:02d}", "{i}", "scene_{i:02d}", "scene_{i}", "clip_{i:02d}",
 #  Tiện ích
 # --------------------------------------------------------------------------- #
 
+def find_media_opt(project_dir: Path, subdir: str, index: int, exts: tuple):
+    """Như find_media nhưng trả về None nếu không có (dùng cho audio không bắt buộc)."""
+    folder = project_dir / subdir
+    if not folder.is_dir():
+        return None
+    for pat in NAME_PATTERNS:
+        for ext in exts:
+            candidate = folder / (pat.format(i=index) + ext)
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def find_media(project_dir: Path, subdir: str, index: int, exts: tuple) -> Path:
     """Tìm file media của cảnh thứ `index` (1-based) trong thư mục `subdir`."""
     folder = project_dir / subdir
@@ -91,30 +104,104 @@ def srt_timestamp(us: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def split_text(text: str, max_len: int = 24) -> list:
-    """Chia lời thoại của 1 cảnh thành các câu phụ đề ngắn (≤ max_len ký tự)."""
+_PAUSE_BEFORE = {
+    "và", "nhưng", "mà", "nên", "thì", "rồi", "vì", "để", "khi", "còn", "hay", "hoặc",
+    "bởi", "nếu", "dù", "tuy", "rằng", "như",
+    "and", "but", "that", "when", "while", "because", "so", "then",
+}
+
+
+def _sentences(text: str) -> list:
+    """Tách text thành các CÂU trọn vẹn theo dấu . ! ? — KHÔNG tách tại dấu ba chấm (... / …)."""
+    out, buf, i, n = [], "", 0, len(text)
+    while i < n:
+        ch = text[i]
+        buf += ch
+        if ch in ".!?":
+            j = i + 1
+            while j < n and text[j] in ".!?…\"”’»)]":
+                buf += text[j]
+                j += 1
+            tail = buf.rstrip("\"”’»)] ")
+            is_ellipsis = tail.endswith("...") or tail.endswith("…")
+            nxt_ok = (j >= n) or text[j].isspace()
+            if nxt_ok and not is_ellipsis:
+                out.append(buf.strip())
+                buf = ""
+            i = j
+            continue
+        i += 1
+    if buf.strip():
+        out.append(buf.strip())
+    return [s for s in out if s]
+
+
+def _split_long(sentence: str, max_words: int) -> list:
+    """Cắt câu quá dài (> max_words từ) tại dấu phẩy / trước từ nối / ranh giới từ."""
+    parts = []
+    rest = sentence.strip()
+    while len(rest.split()) > max_words:
+        words = rest.split()
+        best = (None, max_words)
+        lo = max(4, max_words // 2)
+        hi = min(max_words, len(words) - 1)
+        for idx in range(lo, hi + 1):
+            score = abs(idx - max_words)
+            if words[idx - 1].endswith((",", ";", ":", "…")):
+                score -= 12
+            nxt = words[idx].strip(",;:.!?…\"”’").lower()
+            if nxt in _PAUSE_BEFORE:
+                score -= 6
+            if best[0] is None or score < best[0]:
+                best = (score, idx)
+        cut = best[1]
+        parts.append(" ".join(words[:cut]))
+        rest = " ".join(words[cut:])
+    if rest.strip():
+        parts.append(rest.strip())
+    return parts
+
+
+def split_text(text: str, min_words: int = 15, max_words: int = 35) -> list:
+    """Chia lời thoại của 1 cảnh thành các khối phụ đề = CÂU TRỌN VẸN (15–35 từ).
+
+    - Gộp theo dấu chấm/cảm/hỏi (không cắt theo số chữ); KHÔNG tách tại dấu ba chấm (... / …)
+      vì đó là nhịp nghỉ giữa câu.
+    - Câu ngắn (< min_words) gộp với câu kế tiếp nếu tổng ≤ max_words.
+    - Câu quá dài (> max_words) mới cắt tại dấu phẩy / trước từ nối / ranh giới từ.
+    """
     text = re.sub(r"\s+", " ", text.strip())
     if not text:
         return []
-    parts = [p.strip() for p in re.split(r"(?<=[.!?。！？,，;:])\s*", text) if p.strip()]
-    chunks, cur = [], ""
-    for p in parts:
-        if len(cur) + len(p) + (1 if cur else 0) <= max_len:
-            cur = (cur + " " + p).strip() if cur else p
+    sents = _sentences(text)
+    groups, cur = [], ""
+    for s in sents:
+        if not cur:
+            cur = s
             continue
-        if cur:
-            chunks.append(cur)
-            cur = ""
-        while len(p) > max_len:
-            cut = p.rfind(" ", 0, max_len)
-            if cut <= 0:
-                cut = max_len
-            chunks.append(p[:cut].strip())
-            p = p[cut:].strip()
-        cur = p
+        if len(cur.split()) < min_words and len(cur.split()) + len(s.split()) <= max_words:
+            cur = cur + " " + s
+        else:
+            groups.append(cur)
+            cur = s
     if cur:
-        chunks.append(cur)
-    return chunks
+        groups.append(cur)
+    chunks = []
+    for g in groups:
+        if len(g.split()) <= max_words:
+            chunks.append(g)
+        else:
+            chunks.extend(_split_long(g, max_words))
+    if len(chunks) > 1 and len(chunks[-1].split()) < min_words:
+        last = chunks.pop()
+        chunks[-1] = chunks[-1] + " " + last
+    out = []
+    for c in chunks:
+        if out and len(c.split()) < min_words and len(out[-1].split()) + len(c.split()) <= max_words:
+            out[-1] = out[-1] + " " + c
+        else:
+            out.append(c)
+    return out
 
 
 def build_srt(cues: list, path: Path) -> None:
@@ -171,21 +258,40 @@ def build_draft(args) -> None:
     n = len(scenes)
     print(f"[1/4] scenes.json: {n} cảnh")
 
-    # 2. Đọc media + đo thời lượng chính xác (pymediainfo, độ phân giải micro-giây)
-    print("[2/4] Đọc media + đo thời lượng audio ...")
+    # 2. Đọc media + đo thời lượng. Audio là TÙY CHỌN (không cần giọng đọc):
+    #    có wav -> đo chính xác; không có wav -> ước lượng theo số ký tự để SRT khớp video ảnh.
+    def scene_seconds(text: str) -> float:
+        if getattr(args, "scene_sec", 0) and args.scene_sec > 0:
+            return float(args.scene_sec)
+        cps = args.cps if getattr(args, "cps", 0) and args.cps > 0 else 14.0
+        return max(float(getattr(args, "min_scene_sec", 2.0)), len(text) / cps)
+
+    print("[2/4] Đọc media + đo thời lượng (có audio thì đo, không có thì ước tính theo chữ) ...")
     scene_media = []
     total_us = 0
+    any_audio = False
     for i in range(1, n + 1):
-        wav = find_media(project_dir, "audio", i, AUDIO_EXTS)
+        wav = find_media_opt(project_dir, "audio", i, AUDIO_EXTS)
         img = find_media(project_dir, "images", i, IMAGE_EXTS)
-        audio_mat = d.AudioMaterial(str(wav))
         video_mat = d.VideoMaterial(str(img))
-        dur_us = int(audio_mat.duration)
+        text = str(scenes[i - 1]["text"]).strip()
+        audio_mat = None
+        dur_us = 0
+        measured = False
+        if wav is not None:
+            audio_mat = d.AudioMaterial(str(wav))
+            dur_us = int(audio_mat.duration)
+            measured = dur_us > 0
+        if not measured:
+            dur_us = int(round(scene_seconds(text) * 1_000_000))
+            audio_mat = None
         if dur_us <= 0:
-            raise ValueError(f"Audio {wav.name} có thời lượng không hợp lệ")
+            raise ValueError(f"Cảnh {i} có thời lượng không hợp lệ")
+        if audio_mat is not None:
+            any_audio = True
         scene_media.append({
             "index": i,
-            "text": str(scenes[i - 1]["text"]).strip(),
+            "text": text,
             "wav": wav,
             "img": img,
             "audio_mat": audio_mat,
@@ -194,7 +300,9 @@ def build_draft(args) -> None:
             "start_us": total_us,
         })
         total_us += dur_us
-        print(f"      cảnh {i:02d}: {wav.name} = {dur_us / 1e6:7.3f}s | {img.name} "
+        src = (f"{wav.name} = {dur_us / 1e6:7.3f}s" if measured
+               else f"~{dur_us / 1e6:7.3f}s (uoc tinh theo chu)")
+        print(f"      cảnh {i:02d}: {src} | {img.name} "
               f"({video_mat.width}x{video_mat.height})")
 
     # 3. Tạo draft
@@ -213,11 +321,11 @@ def build_draft(args) -> None:
                                  allow_replace=args.replace)
     script.content["id"] = str(uuid.uuid4()).upper()
 
-    # Video track (lớp nền/main) + Audio track
-    script.append_tracks([
-        d.TrackSpec(d.TrackType.video, "main"),
-        d.TrackSpec(d.TrackType.audio, "narration"),
-    ])
+    # Video track (lớp nền/main); Audio track chỉ thêm khi THẬT SỰ có audio (không bắt buộc)
+    track_specs = [d.TrackSpec(d.TrackType.video, "main")]
+    if any_audio:
+        track_specs.append(d.TrackSpec(d.TrackType.audio, "narration"))
+    script.append_tracks(track_specs)
 
     cues = []
     t_cursor = 0
@@ -229,17 +337,23 @@ def build_draft(args) -> None:
         img_seg.add_keyframe(d.KeyframeProperty.uniform_scale, dur_us, args.zoom_end)
         script.add_segment(img_seg, "main")
 
-        audio_seg = d.AudioSegment(sm["audio_mat"], d.trange(start_us, dur_us))
-        script.add_segment(audio_seg, "narration")
+        if sm["audio_mat"] is not None:
+            audio_seg = d.AudioSegment(sm["audio_mat"], d.trange(start_us, dur_us))
+            script.add_segment(audio_seg, "narration")
 
-        # Phụ đề: chia cảnh thành các câu ngắn, phân thời gian theo độ dài câu
+        # Phụ đề: mỗi khối = 1 câu trọn vẹn (15–35 từ); giữ mốc đầu khối đầu, mốc cuối khối cuối = hết cảnh
         chunks = split_text(sm["text"])
         total_chars = sum(len(c) for c in chunks) or 1
         cue_t = start_us
-        for c in chunks:
-            cue_dur = round(dur_us * len(c) / total_chars)
-            cues.append((cue_t, cue_t + cue_dur, c))
-            cue_t += cue_dur
+        acc = 0
+        for ci, c in enumerate(chunks):
+            if ci == len(chunks) - 1:
+                cue_end = start_us + dur_us
+            else:
+                acc += len(c)
+                cue_end = start_us + round(dur_us * acc / total_chars)
+            cues.append((cue_t, cue_end, c))
+            cue_t = cue_end
         t_cursor += dur_us
 
     script.save()
@@ -256,12 +370,13 @@ def build_draft(args) -> None:
     print(f"  Total thời lượng : {total_us / 1e6:.2f}s ({t_cursor / 1e6:.2f}s track)")
     print(f"  Canvas           : {args.width}x{args.height} @ {args.fps}fps (9:16)")
     print(f"  Zoom mỗi cảnh    : {args.zoom_start * 100:.0f}% -> {args.zoom_end * 100:.0f}%")
+    print(f"  Âm thanh         : {'có audio (đo từ wav)' if any_audio else 'không có giọng đọc (ước tính theo chữ)'}")
     print(f"  Draft            : {draft_folder}")
-    print(f"  Phụ đề SRT       : {srt_path} ({len(cues)} câu)")
+    print(f"  Phụ đề SRT       : {srt_path} ({len(cues)} câu) — mốc thời gian khớp video ảnh")
     print("  " + "=" * 62)
     print("\n  Các bước tiếp theo trong CapCut PC:")
     print("    1. Mở CapCut -> thấy draft mới trong danh sách, bấm vào")
-    print("    2. Bấm Preview để kiểm tra: hình + giọng đọc + zoom đã khớp chưa")
+    print("    2. Bấm Preview để kiểm tra: hình + zoom đã khớp chưa")
     print(f"    3. Import phụ đề: Text -> Import SRT -> chọn {srt_path.name}")
     print("    4. Thêm nhạc nền (BGM) + hiệu ứng âm thanh (SFX)")
     print("    5. Export (khuyến nghị 1080x1920, 30fps)")
@@ -289,6 +404,12 @@ def main():
                     help="Tỷ lệ zoom cuối cảnh (mặc định 1.10 = 10%% zoom-in)")
     ap.add_argument("--replace", action="store_true",
                     help="Cho phép ghi đè draft đã có tên trùng")
+    ap.add_argument("--cps", type=float, default=14.0,
+                    help="Tốc độ đọc ước lượng (ký tự/giây) khi KHÔNG có audio (mặc định 14)")
+    ap.add_argument("--min-scene-sec", type=float, default=2.0,
+                    help="Thời lượng tối thiểu mỗi cảnh khi ước tính theo chữ (giây)")
+    ap.add_argument("--scene-sec", type=float, default=0.0,
+                    help="Cố định thời lượng mỗi cảnh (giây); 0 = ước tính theo số ký tự")
     args = ap.parse_args()
 
     if args.output_dir is None and args.capcut_dir:

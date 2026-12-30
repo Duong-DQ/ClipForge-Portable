@@ -23,10 +23,11 @@ import threading
 import time
 import uuid
 import webbrowser
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 try:
@@ -35,7 +36,7 @@ except Exception:
     pass
 
 HERE = Path(__file__).resolve().parent
-BUILD = "2026-12-09 11:10"
+BUILD = "2026-12-30 19:00"
 CONFIG_PATH = HERE / "webui_config.json"
 STEP_NAMES = ["script", "tts", "images", "draft"]
 STEP_LABELS = {
@@ -67,7 +68,7 @@ DEFAULT_CONFIG = {
         "cps": 14.0,
     },
     "zoom_start": 1.0,
-    "zoom_end": 1.10,
+    "zoom_end": 1.04,
     "replace": True,
     "llm": {
         "enabled": False,
@@ -86,9 +87,20 @@ DEFAULT_CONFIG = {
     },
     "image": {
         "enabled": False,
+        "provider": "gemini",          # gemini | comfyui | openai
         "base_url": "http://127.0.0.1:8188",
         "workflow_file": "",
         "seed": 0,
+        "api_base": "https://generativelanguage.googleapis.com/v1beta",
+        "api_key": "",
+        "model": "imagen-3.0-generate-002",
+        "concurrency": 1,
+        "style": (
+            "2D cartoon illustration, thick black ink outlines, hand-drawn comic style, "
+            "flat muted dark teal and brown palette, warm golden yellow highlight on the key object, "
+            "simple crosshatch shading, subtle paper grain, single character standing full body in the centre, "
+            "simple background, vertical 9:16 composition, no text, no watermark"
+        ),
     },
 }
 
@@ -96,7 +108,7 @@ LOCK = threading.Lock()
 STOP_EVENT = threading.Event()
 STATE = {
     "state": "idle",  # idle | running | stopping | done | error
-    "stages": {k: {"status": "pending", "note": ""} for k in STEP_NAMES},
+    "stages": {k: {"status": "pending", "note": "", "progress": 0} for k in STEP_NAMES},
     "logs": [],
     "result": None,
     "started_at": None,
@@ -142,9 +154,14 @@ def log(msg: str) -> None:
             del STATE["logs"][:200]
 
 
-def set_stage(name: str, status: str, note: str = "") -> None:
+def set_stage(name: str, status: str, note: str = "", progress=None) -> None:
     with LOCK:
-        STATE["stages"][name] = {"status": status, "note": note}
+        cur = STATE["stages"].get(name) or {}
+        STATE["stages"][name] = {
+            "status": status,
+            "note": note,
+            "progress": progress if progress is not None else cur.get("progress", 0),
+        }
 
 
 def snapshot() -> dict:
@@ -249,48 +266,95 @@ def detect_services() -> dict:
 
 # ----------------------------------------------------------------------------- stages
 SCRIPT_SYSTEM = (
-    "Ban la bien tap vien kich ban cho video ke chuyen lich su / van hoc, dang doc 9:16 cho TikTok/Reels.\n"
-    "Nhiem vu: TOM TAT va VIET LAI van ban goc thanh kich ban ke chuyen, chia thanh nhieu canh.\n"
-    "NGON NGU: tu nhan biet ngon ngu cua van ban goc va viet 'text' BANG CHINH NGON NGU DO\n"
-    "(van ban tieng Anh -> text tieng Anh; tieng Viet -> text tieng Viet; tieng Trung -> text tieng Trung...).\n"
-    "Khong dich sang ngon ngu khac. Chi rieng 'prompt' LUON viet bang TIENG ANH cho model SDXL.\n"
-    "Quy tac:\n"
-    "1. Giu dung su kien, ten nhan vat, dia danh, moc thoi gian cua ban goc; KHONG bia them chi tiet.\n"
-    "2. Rut gon: bo cac doan liet ke, ngoai hinh phu, doan trung y; giu lai dien bien chinh.\n"
-    "3. Canh 1 phai la cau mo dau gay to mo (hook), canh cuoi la cau ket dong.\n"
-    "4. Moi canh 2-4 cau, doc tu nhien mat 8-15 giay; cau ngan, tranh tu kho, tranh viet tat.\n"
-    "5. Moi canh co mot 'prompt' TIENG ANH mo ta dung hinh anh cua canh do:\n"
-    "   boi canh, nhan vat (giong nhau giua cac canh neu cung mot nhan vat), hanh dong, anh sang,\n"
-    "   phong cach tranh minh hoa lich su, bo cuc doc 9:16, khong co chu trong anh.\n"
-    "   Vi du: 'old Vietnamese village at dusk, an old fisherman in brown tunic standing by a bamboo boat, "
-    "warm lantern light, muted earthy palette, painterly historical illustration, vertical composition, no text'.\n"
-    "6. Tra ve DUY NHAT mot JSON array, khong markdown, khong giai thich truoc/sau.\n"
-    'Dinh dang: [{"text": "loi ke", "prompt": "english image prompt"}, ...]\n'
+    "Bạn là biên tập viên kịch bản cho video kể chuyện lịch sử / văn học, dạng dọc 9:16 cho TikTok/Reels.\n"
+    "Nhiệm vụ: TÓM TẮT và VIẾT LẠI văn bản gốc thành kịch bản kể chuyện, chia thành nhiều cảnh.\n"
+    "NGÔN NGỮ: tự nhận biết ngôn ngữ của văn bản gốc và viết 'text' BẰNG CHÍNH NGÔN NGỮ ĐÓ\n"
+    "(văn bản tiếng Anh -> text tiếng Anh; tiếng Việt -> text tiếng Việt; tiếng Trung -> text tiếng Trung...).\n"
+    "Không dịch sang ngôn ngữ khác. Riêng 'prompt' LUÔN viết bằng TIẾNG ANH cho model SDXL.\n"
+    "CHÍNH TẢ TIẾNG VIỆT: khi viết tiếng Việt phải CÓ DẤU ĐẦY ĐỦ (dấu thanh, dấu mũ, dấu móc, chữ đ) — "
+    "TUYỆT ĐỐI KHÔNG viết không dấu, không viết tắt kiểu 'ko', 'dc', 'ng'; giữ đúng dấu của tên riêng, địa danh.\n"
+    "DẤU CÂU CHO GIỌNG ĐỌC (rất quan trọng — mỗi khối phụ đề là một CÂU TRỌN VẸN để giọng AI lên giọng ở đầu câu và trầm ở cuối câu):\n"
+    "- Mỗi câu trong 'text' phải là CÂU HOÀN CHỈNH, dài 15-35 chữ; KHÔNG viết câu cụt, KHÔNG ngắt câu giữa ý bằng dấu chấm.\n"
+    "- Chỉ đặt dấu chấm (.) khi thật sự hết ý. Các vế trong cùng một câu ngăn bằng dấu phẩy (,) để lấy hơi ngắn.\n"
+    "- Trước chi tiết tạo kịch tính / bất ngờ, đặt dấu ba chấm (...) — ví dụ: 'Hắn ta... với ánh nhìn đầy hằn học', "
+    "'... nhưng chủ quán lại không chịu nghe'. Dấu ba chấm KHÔNG dùng để kết thúc câu.\n"
+    "PHONG CÁCH KỂ CHUYỆN (theo kiểu video ngắn đang lan truyền mạnh):\n"
+    "- Mỗi cảnh chỉ kể MỘT hành động / MỘT sự kiện rõ ràng; không nhồi nhiều ý.\n"
+    "- Mỗi 'text' gồm 1-2 câu trọn vẹn (mỗi câu 15-35 chữ), đọc tự nhiên mất 4-8 giây. Câu gọn, động từ mạnh, "
+    "từ đời thường để người xem nghe là hiểu ngay; tránh từ khó, tránh viết tắt.\n"
+    "- Mở đầu (cảnh 1) là câu hỏi HOOK gây sốc, nêu con số / chi tiết bất ngờ (ví dụ: 'Chỉ vì ăn cắp một ổ bánh mì "
+    "phải ngồi tù 19 năm?'). Câu cuối là câu kết đọng, không cần thêm bài học.\n"
+    "- Kể ở ngôi thứ 3, hiện tại; không bình luận dài dòng; không lặp ý giữa các cảnh.\n"
+    "- Mỗi cảnh có 'headline': nhãn ngắn 3-7 chữ, kiểu câu hỏi hoặc cụm danh từ tóm tắt cảnh đó "
+    "(ví dụ: 'Ngày được thả tự do', 'Lấy trộm bộ đồ bạc', 'Tấm giấy vàng của người tù khổ sai').\n"
+    "Quy tắc:\n"
+    "1. Giữ đúng sự kiện, tên nhân vật, địa danh, mốc thời gian của bản gốc; KHÔNG bịa thêm chi tiết.\n"
+    "2. Rút gọn: bỏ các đoạn liệt kê, ngoại hình phụ, đoạn trùng ý; giữ lại diễn biến chính.\n"
+    "3. Cảnh 1 phải là câu mở đầu gây tò mò (hook), cảnh cuối là câu kết đọng.\n"
+    "4. Mỗi cảnh 1-2 câu trọn vẹn (4-8 giây đọc), mỗi câu 15-35 chữ, dùng dấu phẩy và dấu ba chấm đúng nhịp; "
+    "tránh từ khó, tránh viết tắt.\n"
+    "5. Mỗi cảnh có một 'prompt' TIẾNG ANH mô tả ĐÚNG NỘI DUNG hình ảnh của cảnh đó:\n"
+    "   một nhân vật chính + hành động + vật quan trọng (key prop), bối cảnh đơn giản;\n"
+    "   nếu cùng nhân vật qua nhiều cảnh thì mô tả ngoại hình giống nhau từng chữ để giữ nhất quán;\n"
+    "   KHÔNG cần mô tả phong cách vẽ (tool tự nối style) và KHÔNG có chữ trong ảnh.\n"
+    "   Ví dụ: 'an old fisherman with grey beard and conical hat, standing full body in the centre, "
+    "holding a golden fish in both hands, simple wooden boat and calm sea behind'.\n"
+    "6. Trả về DUY NHẤT một JSON array, không markdown, không giải thích trước/sau.\n"
+    'Định dạng: [{"headline": "nhãn ngắn 3-7 chữ", "text": "lời kể tiếng Việt có dấu", "prompt": "english image prompt"}, ...]\n'
 )
 
 PARTS_FORMAT = (
-    "7. Nguoi dung muon CHIA THANH NHIEU PHAN (part) de dang thanh nhieu video rieng.\n"
+    "7. Người dùng muốn CHIA THÀNH NHIỀU PHẦN (part) để đăng thành nhiều video riêng.\n"
     "{count_hint}"
-    "   Moi part dai khoang {seconds:.0f} giay doc (uoc tinh ~{budget} ky tu cho phan 'text' cua part do,\n"
-    "   tieng Viet doc ~{cps:.0f} ky tu/giay). Khong dai hon 120% va khong ngan hon 70% muc nay.\n"
-    "   Moi part phai ket thuc o mot tinh tiet gay to mo (cliffhanger), va part sau noi tiep part truoc.\n"
-    "   Dat 'title' ngan gon, vi du: 'Phan 1: Nguoi la tren bo bien'.\n"
-    "8. Tra ve DUY NHAT mot JSON object, khong markdown, khong giai thich:\n"
-    'Dinh dang: {{"parts": [{{"title": "...", "scenes": [{{"text": "...", "prompt": "english image prompt"}}]}}]}}\n'
+    "   Mỗi part dài khoảng {seconds:.0f} giây đọc (ước tính ~{budget} ký tự cho phần 'text' của part đó,\n"
+    "   tiếng Việt đọc ~{cps:.0f} ký tự/giây). Mục tiêu 90-110%: TUYỆT ĐỐI không vượt quá {max_chars} ký tự\n"
+    "   (115%) và không ngắn hơn 90% mức này. PHẢI viết đủ khoảng {nsc} cảnh, mỗi cảnh 70-110 ký tự;\n"
+    "   KHÔNG được tóm tắt ngắn hơn hay kết thúc sớm.\n"
+    "   Mỗi part phải kết thúc ở một tình tiết gây tò mò (cliffhanger), và part sau nối tiếp part trước.\n"
+    "   Đặt 'title' ngắn gọn, ví dụ: 'Phần 1: Người lạ trên bờ biển'.\n"
+    "8. Trả về DUY NHẤT một JSON object, không markdown, không giải thích:\n"
+    'Định dạng: {{"parts": [{{"title": "...", "scenes": [{{"headline": "nhãn ngắn 3-7 chữ", "text": "...", "prompt": "english image prompt"}}]}}]}}\n'
 )
 
 
-def script_system(parts_cfg: dict) -> str:
-    """Prompt he thong: co chia part hay khong."""
-    if not parts_cfg.get("enabled"):
-        return SCRIPT_SYSTEM
-    n = int(parts_cfg.get("count") or 0)
-    count_hint = f"   Chia thanh dung {n} part.\n" if n > 0 else "   Tu chon so part phu hop voi do dai truyen.\n"
-    seconds = float(parts_cfg.get("seconds") or 60)
+def script_system(parts_cfg: dict, story_chars: int = 0) -> str:
+    """Prompt he thong: co chia part hay khong + ngan sach thoi luong."""
+    parts_cfg = parts_cfg or {}
+    seconds = float(parts_cfg.get("seconds") or 0)
     cps = float(parts_cfg.get("cps") or 14)
-    add = PARTS_FORMAT.format(count_hint=count_hint, seconds=seconds, budget=int(seconds * cps), cps=cps)
-    base = SCRIPT_SYSTEM.split("6. Tra ve DUY NHAT")[0]
-    return base + add
+    if parts_cfg.get("enabled") and seconds <= 0:
+        seconds = 60.0
+    budget = int(seconds * cps)
+    nsc = max(1, round(seconds / 6.0))
+    head, tail = SCRIPT_SYSTEM.split("6. Trả về DUY NHẤT", 1)
+    tail = "6. Trả về DUY NHẤT" + tail
+    if parts_cfg.get("enabled"):
+        n = int(parts_cfg.get("count") or 0)
+        if n > 0:
+            count_hint = f"   Chia thành đúng {n} part.\n"
+        elif story_chars > 0:
+            n_sug = max(1, min(30, round((story_chars / cps) / max(1.0, seconds))))
+            count_hint = (f"   Truyện gốc ~{story_chars} ký tự (~{story_chars / cps:.0f} giây đọc) -> "
+                          f"chia thành khoảng {n_sug} part, mỗi part ~{seconds:.0f} giây.\n")
+        else:
+            count_hint = "   Tự chọn số part phù hợp với độ dài truyện.\n"
+        add = PARTS_FORMAT.format(count_hint=count_hint, seconds=seconds, budget=budget, cps=cps,
+                                  max_chars=int(budget * 1.15), nsc=nsc)
+        add = add.replace("7. Người dùng muốn CHIA THÀNH NHIỀU PHẦN",
+                          f"7. Người dùng muốn CHIA THÀNH NHIỀU PHẦN (mỗi part ~{nsc} cảnh)")
+        return head + add
+    if seconds <= 0:
+        return SCRIPT_SYSTEM
+    dur = (
+        f"7. TỔNG THỜI LƯỢNG MONG MUỐN: khoảng {seconds:.0f} giây đọc "
+        f"(~{budget} ký tự cho phần 'text', ~{nsc} cảnh, mỗi cảnh 4-8 giây).\n"
+        f"   PHẢI viết đủ khoảng {nsc} cảnh, mỗi cảnh 70-110 ký tự; KHÔNG được tóm tắt ngắn hơn hay kết thúc sớm.\n"
+        "   Hãy kể đủ chi tiết diễn biến CÓ TRONG truyện gốc để tổng thời lượng đạt khoảng 90-110% mức này.\n"
+        f"   TUYỆT ĐỐI không được vượt quá {int(budget * 1.15)} ký tự (~{seconds * 1.15:.0f} giây).\n"
+        "   (không bịa sự kiện mới; có thể giữ thêm lời thoại, hành động, diễn biến phụ có trong truyện).\n"
+        "   Nếu truyện gốc quá ngắn thì viết hết mức có thể.\n"
+    )
+    return head + dur + tail
 
 
 # ----------------------------------------------------------------------------- parts
@@ -456,6 +520,11 @@ def script_rst(pdir: Path, cfg: dict, title: str = "", offset: float = 0.0, head
             + ("" if measured else "  (uoc tinh)"),
             "-" * 70,
             "",
+        ]
+        hl = str(sc.get("headline") or "").strip()
+        if hl:
+            out += ["HEADLINE:", "", "    " + hl.replace("\n", "\n    "), ""]
+        out += [
             "LOI DOC:",
             "",
             "    " + str(sc.get("text", "")).strip().replace("\n", "\n    "),
@@ -534,6 +603,36 @@ def write_script_rst_all(cfg: dict, root: Path) -> list:
     return out
 
 
+def archive_stale_media(d: Path, new_scenes: list) -> bool:
+    """Neu scenes.json cu khac noi dung moi -> chuyen images/audio cu vao _old_media_<ts> (khong xoa)."""
+    sp = d / "scenes.json"
+    if not sp.exists():
+        return False
+    try:
+        old = json.loads(sp.read_text(encoding="utf-8"))
+    except Exception:
+        old = None
+    old_t = [str(x.get("text", "")) for x in old] if isinstance(old, list) else []
+    new_t = [str(x.get("text", "")) for x in new_scenes]
+    if old_t == new_t:
+        return False
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    dest = d / f"_old_media_{ts}"
+    moved = False
+    for name in ("images", "audio"):
+        src = d / name
+        if src.is_dir() and any(src.iterdir()):
+            dest.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.move(str(src), str(dest / name))
+                moved = True
+            except Exception as ex:  # noqa: BLE001
+                log(f"[kich ban] Khong chuyen duoc {name} cu: {ex}")
+    if moved:
+        log(f"[kich ban] Canh da thay doi -> anh/giong cu duoc luu vao {dest.name} (khong tron voi canh moi).")
+    return moved
+
+
 def write_book(pdir: Path, parts: list, lang: str, source: str = "llm-output") -> list:
     """Ghi cac part ra thu muc part_XX: scenes.json + lang.json + parts.json."""
     meta = []
@@ -541,6 +640,7 @@ def write_book(pdir: Path, parts: list, lang: str, source: str = "llm-output") -
         d = part_dir(pdir, i)
         d.mkdir(parents=True, exist_ok=True)
         scenes = p.get("scenes") or []
+        archive_stale_media(d, scenes)
         (d / "scenes.json").write_text(json.dumps(scenes, ensure_ascii=False, indent=2), encoding="utf-8")
         write_lang(d, lang, source)
         meta.append({
@@ -722,6 +822,14 @@ EN_STOP = {
 VI_MARKED = re.compile(r"[ăâđêôơưĂÂĐÊÔƠƯáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ]")
 
 
+def fix_legacy_vietnamese(text: str) -> str:
+    """Sua ky tu tu font/encoding cu: 'ƣ' (U+01A3) = 'ươ', 'Ƣ' = 'ƯƠ', 'ð'/'Ð' = 'đ'/'Đ'."""
+    if not text or not isinstance(text, str):
+        return text
+    return (text.replace("ƣ", "ươ").replace("Ƣ", "ƯƠ")
+                .replace("ð", "đ").replace("Ð", "Đ"))
+
+
 def detect_language(text: str, default: str = "vi") -> str:
     """Doan ngon ngu cua van ban (dua tren bang chu + tu dung pho bien)."""
     t = (text or "").strip()
@@ -806,13 +914,21 @@ def parse_book(content: str) -> list:
         out = []
         for sc in lst or []:
             if isinstance(sc, dict) and str(sc.get("text", "")).strip():
-                out.append({
-                    "text": str(sc["text"]).strip(),
+                item = {
+                    "text": fix_legacy_vietnamese(str(sc["text"]).strip()),
                     "prompt": str(sc.get("prompt", "")).strip(),
-                })
+                }
+                hl = fix_legacy_vietnamese(str(sc.get("headline", "")).strip())
+                if hl:
+                    item["headline"] = hl
+                out.append(item)
         return out
 
     if isinstance(raw, dict):
+        if not raw.get("parts") and str(raw.get("text", "")).strip():
+            scenes = clean_scenes([raw])
+            if scenes:
+                return [{"title": "Phan 1", "scenes": scenes}]
         for k, p in enumerate(raw.get("parts") or [], 1):
             if isinstance(p, dict):
                 scenes = clean_scenes(p.get("scenes"))
@@ -891,7 +1007,7 @@ def simple_split(story: str, max_chars: int = 220) -> list:
 
 def build_prompt(cfg: dict) -> str:
     """Prompt tom tat de dan vao Gemini web (khong can API key)."""
-    story = (cfg.get("story") or "").strip()
+    story = fix_legacy_vietnamese((cfg.get("story") or "").strip())
     if not story:
         raise RuntimeError("Chua nhap van ban truyen o o 'Van ban truyen'.")
     n = int((cfg.get("llm") or {}).get("scene_count") or 0)
@@ -900,7 +1016,7 @@ def build_prompt(cfg: dict) -> str:
     extra_block = f"\n\nYEU CAU RIENG CUA NGUOI DUNG (uu tien cao nhat, phai tuan thu):\n{extra}" if extra else ""
     lang = detect_language(story)
     return (
-        script_system(cfg.get("parts") or {})
+        script_system(cfg.get("parts") or {}, len(story))
         + extra_block
         + "\n\n---\n"
         + f"Ngon ngu cua van ban goc: {LANG_NAMES.get(lang, lang)}. Hay viet 'text' bang chinh ngon ngu nay."
@@ -928,12 +1044,84 @@ def apply_book(cfg: dict, pdir: Path, book: list, source: str) -> dict:
         log(f"[kich ban] OK ({source}): {len(meta)} phan, tong {n_sc} canh -> {pdir}")
         return {"mode": "parts", "parts": len(meta), "scenes": n_sc, "lang": final_lang, "dir": str(pdir)}
     clean = book[0]["scenes"]
+    archive_stale_media(pdir, clean)
     (pdir / "scenes.json").write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
     write_lang(pdir, final_lang, source)
     write_script_rst(pdir, cfg)
     set_stage("script", "done", f"{len(clean)} canh ({final_lang}) -> scenes.json")
     log(f"[kich ban] OK ({source}): {len(clean)} canh ({final_lang}) -> {pdir / 'scenes.json'}")
     return {"mode": "single", "parts": 1, "scenes": len(clean), "lang": final_lang, "dir": str(pdir)}
+
+
+class LLMError(RuntimeError):
+    """Loi goi LLM; .code = HTTP code cuoi cung (None neu loi khac)."""
+
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code
+
+
+def llm_chat(url: str, payload: dict, headers: dict, base_url: str, model: str):
+    """Goi /chat/completions: tu thu lai khi 429/5xx, doi model Gemini khac neu qua tai, bo qua cau tra loi rong."""
+    cands = [model]
+    if "generativelanguage.googleapis.com" in (base_url or ""):
+        cands += [m for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+                              "gemini-3.1-flash-lite-preview", "gemini-flash-lite-latest")
+                  if m not in cands]
+    waits = [2, 5, 10]
+    last_code, last_detail = None, ""
+    for mi, mdl in enumerate(cands):
+        payload["model"] = mdl
+        net_err = None
+        for attempt in range(1, len(waits) + 2):
+            try:
+                resp = http_json(url, payload, headers, timeout=180)
+                content = (((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                if not content:
+                    # model qua tai co the tra 200 nhung noi dung rong -> coi nhu loi tam thoi
+                    last_code, last_detail = 500, "empty content"
+                    if attempt <= len(waits):
+                        wait = waits[attempt - 1]
+                        log(f"[kich ban] {mdl} tra noi dung rong -> cho {wait}s roi thu lai (lan {attempt}/{len(waits)})...")
+                        time.sleep(wait)
+                        continue
+                    break
+                if mdl != model:
+                    log(f"[kich ban] Model {model} khong dung duoc -> da chuyen sang {mdl}.")
+                return resp, mdl
+            except HTTPError as e:
+                detail = ""
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    pass
+                last_code, last_detail = e.code, detail
+                if e.code in (429, 500, 502, 503, 504) and attempt <= len(waits):
+                    wait = waits[attempt - 1]
+                    log(f"[kich ban] {mdl} tra HTTP {e.code} (qua tai) -> cho {wait}s roi thu lai (lan {attempt}/{len(waits)})...")
+                    time.sleep(wait)
+                    continue
+                break
+            except URLError as e:
+                net_err = e
+                if attempt < 2:
+                    time.sleep(2)
+                    continue
+                break
+        if net_err is not None:
+            raise net_err
+        if last_code not in (404, 429, 500, 502, 503, 504):
+            break  # loi cua key / request -> khong doi model
+        if mi < len(cands) - 1:
+            log(f"[kich ban] {mdl} tra HTTP {last_code} -> thu model khac ({cands[mi + 1]})...")
+    hint = {
+        401: "API key sai hoac het han",
+        402: "Tai khoan het tien",
+        429: "Bi gioi han so lan goi, thu lai sau it phut",
+        404: "Sai Base URL (phai ket thuc bang /v1) hoac model khong ton tai",
+        503: "Model dang qua tai (Google tam thoi het kha dung) — da tu thu lai va doi model khac, van loi thi thu lai sau vai phut",
+    }.get(last_code, "")
+    raise LLMError(f"LLM tra loi HTTP {last_code} {('- ' + hint) if hint else ''}: {last_detail}", last_code)
 
 
 def stage_script(cfg: dict, pdir: Path) -> None:
@@ -953,7 +1141,7 @@ def stage_script(cfg: dict, pdir: Path) -> None:
             log(f"[kich ban] Bo qua: dung scenes.json da dan tu Gemini web.")
             return
     llm = cfg["llm"]
-    story = (cfg.get("story") or "").strip()
+    story = fix_legacy_vietnamese((cfg.get("story") or "").strip())
     lang = detect_language(story) if story else "vi"
     if not llm.get("enabled"):
         # Uu tien van ban truyen nguoi dung dang nhap; scenes.json cu chi dung khi o truyen trong
@@ -965,6 +1153,16 @@ def stage_script(cfg: dict, pdir: Path) -> None:
             scenes = simple_split(story)
             if not scenes:
                 raise RuntimeError("Van ban truyen rong, khong chia duoc canh.")
+            _p = cfg.get("parts") or {}
+            _cps = float(_p.get("cps") or 14) or 14.0
+            _est = sum(len(str(s.get("text", ""))) for s in scenes) / _cps
+            _tgt = float(_p.get("seconds") or 0)
+            if _tgt:
+                if _est < 0.7 * _tgt:
+                    log(f"[kich ban] CANH BAO: truyen chi doc ~{_est:.0f}s, ngan hon muc tieu {_tgt:.0f}s "
+                        "(khong dung AI nen khong viet dai them duoc).")
+                else:
+                    log(f"[kich ban] Thoi luong uoc tinh: ~{_est:.0f}s / muc tieu {_tgt:.0f}s.")
             pdir.mkdir(parents=True, exist_ok=True)
             if parts_enabled(cfg):
                 book = split_into_parts(scenes, cfg.get("parts") or {})
@@ -974,6 +1172,7 @@ def stage_script(cfg: dict, pdir: Path) -> None:
                 for m in meta:
                     log(f"[kich ban] {m['title']}: {m['scenes']} canh -> {m['dir']}/scenes.json")
             else:
+                archive_stale_media(pdir, scenes)
                 scenes_path.write_text(json.dumps(scenes, ensure_ascii=False, indent=2), encoding="utf-8")
                 write_lang(pdir, lang, "detected")
                 set_stage("script", "done", f"{len(scenes)} canh (tu chia, khong dung AI)")
@@ -1011,62 +1210,273 @@ def stage_script(cfg: dict, pdir: Path) -> None:
     is_local = is_local_host(host)
     if not key and not is_local:
         raise RuntimeError(
-            "Chua nhap API key cho LLM. Neu model chay tren chinh may ban (Ollama, LM Studio...) "
-            "thi de trong key; neu dung dich vu ngoai (DeepSeek/OpenAI) thi hay dan key vao."
+            "Gemini/LLM can API key. Co 2 cach: (1) dan API key vao o 'API Key' roi bam Bat dau de tu tom tat; "
+            "hoac (2) khong co key thi dung nut '📋 Copy prompt tom tat + mo Gemini' — tool sinh prompt, ban dan "
+            "sang gemini.google.com roi dan JSON ket qua ve o 'Dan ket qua JSON'."
         )
     n_scenes = int(llm.get("scene_count") or 0)
     hint = f" So canh mong muon: {n_scenes}." if n_scenes > 0 else ""
     lang_hint = f"Ngon ngu cua van ban goc: {LANG_NAMES.get(lang, lang)}. Hay viet 'text' bang chinh ngon ngu nay."
     extra = (cfg.get("prompt_extra") or "").strip()
     extra_block = f"\n\nYEU CAU RIENG CUA NGUOI DUNG (uu tien cao nhat):\n{extra}" if extra else ""
+
+    # ngan sach thoi luong: 'Thoi luong moi video' (parts.seconds) duoc AI tinh ca khi khong chia part
+    p_cfg = cfg.get("parts") or {}
+    p_sec = float(p_cfg.get("seconds") or 0)
+    p_cps = float(p_cfg.get("cps") or 14) or 14.0
+    story_s = len(story) / p_cps
+    if parts_enabled(cfg):
+        n_want = int(p_cfg.get("count") or 0) or max(1, round(story_s / max(1.0, p_sec or 60)))
+        target_total = n_want * (p_sec or 60)
+    else:
+        target_total = p_sec
+    target_eff = min(target_total, story_s) if target_total > 0 else 0.0
+    if target_total > 0:
+        if story_s < target_total * 0.8:
+            log(f"[kich ban] Muc tieu {target_total:.0f}s nhung truyen goc chi doc ~{story_s:.0f}s "
+                f"(~{len(story)} ky tu) -> se viet toi da co the.")
+        else:
+            log(f"[kich ban] Thoi luong muc tieu: ~{target_eff:.0f}s (~{int(target_eff * p_cps)} ky tu, "
+                f"~{max(1, round(target_eff / 6))} canh).")
     log(f"[kich ban] Ngon ngu phat hien: {LANG_NAMES.get(lang, lang)} ({lang})")
     log(f"[kich ban] Goi LLM {llm.get('model')} tai {llm.get('base_url')} ...")
     payload = {
         "model": llm.get("model"),
         "temperature": 0.7,
         "messages": [
-            {"role": "system", "content": script_system(cfg.get("parts") or {})},
+            {"role": "system", "content": script_system(p_cfg, len(story))},
             {"role": "user", "content": lang_hint + hint + extra_block + "\n\nVAN BAN GOC:\n" + story},
         ],
     }
     url = llm.get("base_url", "").rstrip("/") + "/chat/completions"
     headers = {"Authorization": "Bearer " + key} if key else {}
+
+    def _plain_split_fallback(note: str) -> None:
+        log(f"[kich ban] {note} -> tam chia canh theo cau (chat luong thap hon; chay lai sau vai phut "
+            "khi AI het qua tai de AI viet lai kich ban).")
+        scenes = simple_split(story)
+        pdir.mkdir(parents=True, exist_ok=True)
+        if parts_enabled(cfg):
+            meta = write_book(pdir, split_into_parts(scenes, cfg.get("parts") or {}), lang, "detected")
+            set_stage("script", "done", f"{len(meta)} phan (tu chia, AI khong dung duoc)")
+        else:
+            archive_stale_media(pdir, scenes)
+            scenes_path.write_text(json.dumps(scenes, ensure_ascii=False, indent=2), encoding="utf-8")
+            write_lang(pdir, lang, "detected")
+            set_stage("script", "done", f"{len(scenes)} canh (tu chia, AI khong dung duoc)")
+
     try:
-        resp = http_json(url, payload, headers, timeout=180)
-    except HTTPError as e:
-        detail = ""
-        try:
-            detail = e.read().decode("utf-8", "replace")[:300]
-        except Exception:
-            pass
-        hint = {
-            401: "API key sai hoac het han",
-            402: "Tai khoan het tien",
-            429: "Bi gioi han so lan goi, thu lai sau",
-            404: "Sai Base URL (phai ket thuc bang /v1)",
-        }.get(e.code, "")
-        raise RuntimeError(f"LLM tra loi HTTP {e.code} {('- ' + hint) if hint else ''}: {detail}") from None
+        resp, _used_model = llm_chat(url, payload, headers, llm.get("base_url", ""), str(llm.get("model") or ""))
+    except LLMError as e:
+        if e.code in (429, 500, 502, 503, 504) and cfg.get("auto_split", True) and story:
+            log(f"[kich ban] CANH BAO LLM: {str(e)[:200]}")
+            _plain_split_fallback(f"LLM qua tai / loi tam thoi (HTTP {e.code})")
+            return
+        raise
     except URLError as e:
         if is_local and cfg.get("auto_split", True) and story:
-            log(f"[kich ban] Khong ket noi duoc LLM local ({e.reason}) -> tu chia canh theo cau.")
-            scenes = simple_split(story)
-            pdir.mkdir(parents=True, exist_ok=True)
-            if parts_enabled(cfg):
-                meta = write_book(pdir, split_into_parts(scenes, cfg.get("parts") or {}), lang, "detected")
-                set_stage("script", "done", f"{len(meta)} phan (tu chia, AI khong ket noi duoc)")
-            else:
-                scenes_path.write_text(json.dumps(scenes, ensure_ascii=False, indent=2), encoding="utf-8")
-                write_lang(pdir, lang, "detected")
-                set_stage("script", "done", f"{len(scenes)} canh (tu chia, AI khong ket noi duoc)")
+            _plain_split_fallback(f"Khong ket noi duoc LLM local ({e.reason})")
             return
         raise RuntimeError(
             f"Khong ket noi duoc LLM tai {url} ({e.reason}). "
             "Kiem tra service da chay chua / URL co dung khong / co can proxy khong."
         ) from None
-    content = resp["choices"][0]["message"]["content"]
+    content = (((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
     book = parse_book(content)
     if not book:
+        # co the model tra ve van ban khong phai JSON -> xin lai 1 lan chi tra JSON thuan
+        log("[kich ban] LLM tra ve khong phai JSON kich ban -> xin lai 1 lan (chi tra JSON thuan).")
+        payload_fix = dict(payload)
+        payload_fix["messages"] = list(payload["messages"]) + [
+            {"role": "assistant", "content": content or "(rong)"},
+            {"role": "user", "content": "Tra loi vua roi khong phai JSON hop le. Hay tra ve DUNG mang JSON "
+                                        "cua kich ban (khong giai thich, khong ```), theo dung dinh dang da yeu cau."},
+        ]
+        try:
+            resp_f, _ = llm_chat(url, payload_fix, headers, llm.get("base_url", ""), str(llm.get("model") or ""))
+            content2 = (((resp_f.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            book = parse_book(content2)
+            if book:
+                content = content2
+                resp = resp_f
+        except LLMError as e:
+            if e.code in (429, 500, 502, 503, 504) and cfg.get("auto_split", True) and story:
+                log(f"[kich ban] CANH BAO LLM: {str(e)[:200]}")
+                _plain_split_fallback(f"LLM qua tai / loi tam thoi (HTTP {e.code})")
+                return
+        except Exception as ex:  # noqa: BLE001
+            log(f"[kich ban] Xin lai JSON that bai: {str(ex)[:150]}")
+    if not book:
+        if cfg.get("auto_split", True):
+            _plain_split_fallback("LLM khong tra ve JSON kich ban hop le")
+            return
         raise RuntimeError("LLM khong tra ve JSON kich ban hop le.")
+
+    def _book_stats(bk):
+        ch = sum(len(sc.get("text", "")) for pp in bk for sc in pp["scenes"])
+        nsc = sum(len(pp["scenes"]) for pp in bk)
+        return ch, nsc, ch / p_cps
+
+    b_chars, b_nsc, b_est = _book_stats(book)
+    def _rewrite(correction: str):
+        """Gui ban sua (vi du doi do dai) cho LLM; tra ve tuple (book, content, chars, n_scenes, est_s) hoac None."""
+        payload2 = dict(payload)
+        payload2["messages"] = list(payload["messages"]) + [
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": correction},
+        ]
+        try:
+            resp2, _ = llm_chat(url, payload2, headers, llm.get("base_url", ""), str(llm.get("model") or ""))
+            content2 = (((resp2.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            book2 = parse_book(content2)
+            if not book2:
+                log("[kich ban] Ban viet lai khong phai JSON hop le -> xin lai 1 lan (chi tra JSON thuan).")
+                payload2b = dict(payload2)
+                payload2b["messages"] = list(payload2["messages"]) + [
+                    {"role": "assistant", "content": content2 or "(rong)"},
+                    {"role": "user", "content": "Tra loi vua roi khong phai JSON hop le. Hay tra ve DUNG mang JSON "
+                                                "(hoac {\"parts\":[...]}) cua kich ban, khong giai thich, khong ```."},
+                ]
+                resp2b, _ = llm_chat(url, payload2b, headers, llm.get("base_url", ""), str(llm.get("model") or ""))
+                content2 = (((resp2b.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                book2 = parse_book(content2)
+                if not book2:
+                    return None
+            c2, n2, e2 = _book_stats(book2)
+            return book2, content2, c2, n2, e2
+        except Exception as e:  # noqa: BLE001
+            log(f"[kich ban] Khong xin duoc ban viet lai ({str(e)[:120]}).")
+            return None
+
+    want_chars = int(target_eff * p_cps) if target_eff else 0
+    want_sc = max(1, round(target_eff / 6)) if target_eff else 0
+    for rnd in range(1, 3):  # toi da 2 lan xin AI viet lai
+        if not target_eff:
+            break
+        if b_est < 0.85 * target_eff:
+            log(f"[kich ban] Lan {rnd}: kich ban ~{b_est:.0f}s ({b_chars} ky tu, {b_nsc} canh) / muc tieu "
+                f"~{target_eff:.0f}s -> yeu cau AI viet day du hon ...")
+            r = _rewrite(
+                f"Kich ban vua roi chi co {b_nsc} canh, ~{b_chars} ky tu (~{b_est:.0f} giay doc) — THIEU so voi muc tieu "
+                f"~{target_eff:.0f} giay (~{want_chars} ky tu, ~{want_sc} canh). "
+                f"Hay viet lai thanh DU {want_sc} canh theo DUNG dinh dang JSON nhu cu: giu canh 1 la cau hoi hook; "
+                "duyet tu dau den cuoi truyen goc, moi su kien chinh 1 canh; moi canh 70-110 ky tu (1-2 cau ngan); "
+                "them hanh dong / loi thoai / khong khi CO TRONG truyen goc; KHONG bia su kien moi, KHONG ket thuc som. "
+                "Chi tra ve JSON."
+            )
+            if not r:
+                break
+            book2, content2, c2, n2, e2 = r
+            if e2 > b_est:
+                log(f"[kich ban] Ban viet lai: ~{e2:.0f}s ({c2} ky tu, {n2} canh)")
+                book, content, b_chars, b_nsc, b_est = book2, content2, c2, n2, e2
+                if b_est >= 0.85 * target_eff:
+                    break
+            else:
+                log(f"[kich ban] Ban viet lai khong dai hon (~{e2:.0f}s) -> thu lai lan nua.")
+        elif b_est > 1.15 * target_eff:
+            log(f"[kich ban] Lan {rnd}: kich ban ~{b_est:.0f}s ({b_chars} ky tu, {b_nsc} canh) vuot muc tieu "
+                f"~{target_eff:.0f}s (>115%) -> yeu cau AI rut gon lai ...")
+            r = _rewrite(
+                f"Kich ban vua roi dai ~{b_chars} ky tu (~{b_est:.0f} giay doc), VUOT muc tieu "
+                f"~{target_eff:.0f} giay (~{want_chars} ky tu, ~{want_sc} canh). "
+                "Hay viet lai NGAN GON hon theo DUNG dinh dang JSON nhu cu: giu nguyen canh 1 la cau hoi hook va "
+                "cac su kien chinh, luoc bot tu 30% do dai (gop y trung, bo chi tiet phu/mo ta dai dong), "
+                f"tong 'text' phai ~{want_chars} ky tu. KHONG bia su kien moi, KHONG bo mat ket cuc. Chi tra ve JSON."
+            )
+            if not r:
+                break
+            book2, content2, c2, n2, e2 = r
+            if e2 < b_est:
+                log(f"[kich ban] Ban rut gon: ~{e2:.0f}s ({c2} ky tu, {n2} canh)")
+                book, content, b_chars, b_nsc, b_est = book2, content2, c2, n2, e2
+                if b_est <= 1.15 * target_eff:
+                    break
+            else:
+                log(f"[kich ban] Ban rut gon khong ngan hon (~{e2:.0f}s) -> thu lai lan nua.")
+        else:
+            break
+
+    def _trim_scene_list(scn: list, budget_chars: int) -> tuple:
+        """AI rut gon khong duoc -> chon bot canh (AI chon chi so; su that bai thi tu cat bot deu). Giu canh dau + cuoi."""
+        if len(scn) <= 2 or budget_chars <= 0:
+            return scn, ""
+        total = sum(len(s.get("text", "")) for s in scn)
+        if total <= budget_chars:
+            return scn, ""
+        idxs = []
+        try:
+            lst = [{"i": i, "text": s.get("text", "")} for i, s in enumerate(scn)]
+            payload3 = {
+                "model": llm.get("model"), "temperature": 0.2,
+                "messages": [
+                    {"role": "system", "content":
+                        "Ban la bien tap vien phim ngan. Tu danh sach canh cua mot kich ban co san, CHON cac canh "
+                        "can GIU de tong do dai dat muc tieu. KHONG viet lai noi dung. Bat buoc giu canh dau tien, "
+                        "canh cuoi cung va cac su kien chinh (dinh cao, ket cuc). Chi tra ve DUY NHAT mang JSON cac "
+                        "so nguyen chi so canh can giu, vi du [0,1,2,5,...]."},
+                    {"role": "user", "content": json.dumps(lst, ensure_ascii=False) +
+                        f"\n\nTong hien tai: {total} ky tu ({len(scn)} canh). Can con khoang {budget_chars} ky tu "
+                        f"(cho phep {int(budget_chars * 0.85)}-{budget_chars}). Tra ve mang JSON cac chi so canh can giu."},
+                ],
+            }
+            resp3, _ = llm_chat(url, payload3, headers, llm.get("base_url", ""), str(llm.get("model") or ""))
+            c3 = (((resp3.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            i1, i2 = c3.find("["), c3.rfind("]")
+            if i1 >= 0 and i2 > i1:
+                for x in json.loads(c3[i1:i2 + 1]):
+                    try:
+                        iv = int(x)
+                    except Exception:
+                        continue
+                    if 0 <= iv < len(scn):
+                        idxs.append(iv)
+        except Exception as e:  # noqa: BLE001
+            log(f"[kich ban] Nho AI chon bot canh that bai ({str(e)[:110]}).")
+        idxs = sorted(set(idxs))
+        if idxs and (sum(len(scn[i].get("text", "")) for i in idxs) <= budget_chars * 1.02) \
+                and idxs[0] == 0 and idxs[-1] == len(scn) - 1:
+            return [scn[i] for i in idxs], "AI chon giu"
+        # tu cat bot deu (bo canh o giua, cach deu; luon giu canh dau + cuoi)
+        kept = list(range(len(scn)))
+        for _ in range(300):
+            tot = sum(len(scn[i].get("text", "")) for i in kept)
+            if len(kept) <= 2 or tot <= budget_chars:
+                break
+            avg = tot / len(kept)
+            drop_n = max(1, int(round((tot - budget_chars) / max(1.0, avg))))
+            drop_n = min(drop_n, len(kept) - 2)
+            pos = sorted({int(round((j + 1) * len(kept) / (drop_n + 1))) for j in range(drop_n)})
+            pos = [q for q in pos if 0 < q < len(kept) - 1] or [len(kept) // 2]
+            kept = [v for k_, v in enumerate(kept) if k_ not in pos]
+        return [scn[i] for i in kept], "tu cat bot deu"
+
+    if target_eff and b_est > 1.15 * target_eff:
+        per_part = target_eff / max(1, len(book))
+        part_budget = int(per_part * p_cps * 1.08)
+        new_book, removed = [], 0
+        how = ""
+        for pp in book:
+            scn = pp.get("scenes") or []
+            new_scn, how1 = _trim_scene_list(scn, part_budget)
+            removed += len(scn) - len(new_scn)
+            how = how1 or how
+            new_book.append({**pp, "scenes": new_scn})
+        if removed > 0:
+            nc, nn, ne = _book_stats(new_book)
+            log(f"[kich ban] GIAM DO LAI ({how}): bo {removed} canh -> ~{ne:.0f}s ({nc} ky tu, {nn} canh) "
+                f"/ muc tieu {target_eff:.0f}s")
+            book = new_book
+            b_chars, b_nsc, b_est = nc, nn, ne
+
+    if target_eff and b_est < 0.8 * target_eff:
+        log(f"[kich ban] CANH BAO: kich ban ~{b_est:.0f}s, ngan hon muc tieu {target_eff:.0f}s "
+            f"({b_chars} ky tu). Tang van ban truyen hoac chinh lai muc tieu.")
+    elif target_eff and b_est > 1.15 * target_eff:
+        log(f"[kich ban] CANH BAO: kich ban ~{b_est:.0f}s, dai hon muc tieu {target_eff:.0f}s "
+            f"({b_chars} ky tu). Giam 'Thoi luong video' hoac chinh tay scenes.json.")
+    elif target_eff:
+        log(f"[kich ban] Thoi luong uoc tinh: ~{b_est:.0f}s / muc tieu {target_eff:.0f}s.")
     all_text = " ".join(sc["text"] for p in book for sc in p["scenes"])
     out_lang = detect_language(all_text, lang)
     final_lang = lang
@@ -1087,6 +1497,7 @@ def stage_script(cfg: dict, pdir: Path) -> None:
         log(f"[kich ban] OK: {len(meta)} phan, tong {n_sc} canh ({LANG_NAMES.get(final_lang, final_lang)}).")
         return
     clean = book[0]["scenes"]
+    archive_stale_media(pdir, clean)
     scenes_path.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
     write_lang(pdir, final_lang, "llm-output")
     set_stage("script", "done", f"{len(clean)} canh ({final_lang}) -> scenes.json")
@@ -1162,11 +1573,185 @@ def _fill(obj, mapping: dict):
     if isinstance(obj, list):
         return [_fill(v, mapping) for v in obj]
     if isinstance(obj, str):
+        for key, val in mapping.items():
+            if obj.strip() == "{{" + key + "}}":
+                return val  # giu nguyen kieu (seed phai la int)
         s = obj
         for key, val in mapping.items():
             s = s.replace("{{" + key + "}}", str(val))
         return s
     return obj
+
+
+def prepare_workflow(workflow: dict, raw_text: str) -> tuple[dict, str]:
+    """Workflow xuat tu ComfyUI (API format) chua co placeholder -> tu gan vao node chuan.
+    Tra ve (workflow, ghi_chu). ghi_chu '' = da co placeholder san."""
+    if "{{PROMPT}}" in raw_text:
+        return workflow, ""
+    nodes = workflow if isinstance(workflow, dict) else {}
+    if isinstance(nodes.get("prompt"), dict):
+        nodes = nodes["prompt"]
+    cls = {nid: (n.get("class_type") or "") for nid, n in nodes.items() if isinstance(n, dict)}
+
+    def first(*names):
+        for nid, c in cls.items():
+            if c in names:
+                return nid
+        return None
+
+    ks = first("KSampler", "KSamplerAdvanced")
+    save = first("SaveImage")
+    if not ks or not save:
+        return workflow, ("!Workflow khong co node KSampler/SaveImage theo chuan ComfyUI — "
+                          "hay xuat lai bang Save (API Format) trong ComfyUI.")
+    wf = json.loads(json.dumps(workflow))
+    wn = wf["prompt"] if isinstance(wf.get("prompt"), dict) else wf
+    kinputs = wn[ks].setdefault("inputs", {})
+    for key in ("seed", "noise_seed"):
+        if key in kinputs:
+            kinputs[key] = "{{SEED}}"
+            break
+    else:
+        kinputs["seed"] = "{{SEED}}"
+    wn[save].setdefault("inputs", {})["filename_prefix"] = "{{PREFIX}}"
+
+    pos = None
+    link = kinputs.get("positive")
+    if isinstance(link, list) and link and str(link[0]) in wn:
+        pos = str(link[0])
+    if not pos:
+        neg = kinputs.get("negative")
+        neg_id = str(neg[0]) if isinstance(neg, list) and neg else ""
+        pos = next((nid for nid, c in cls.items() if c in ("CLIPTextEncode", "BNK_CLIPTextEncodeAdvanced") and nid != neg_id), None)
+    note = ""
+    if pos:
+        wn[pos].setdefault("inputs", {})["text"] = "{{PROMPT}}"
+        note = (f"Workflow khong co placeholder -> tu gan: prompt vao node {pos}, "
+                f"seed vao node {ks}, ten file vao node {save}.")
+    else:
+        note = ("!" + "Workflow thieu placeholder {{PROMPT}} va khong tim thay node prompt de tu gan. "
+                "Xuat lai workflow tu ComfyUI o dinh dang API, hoac sua tay: o prompt dan {{PROMPT}}, "
+                "o seed dan {{SEED}}, o filename_prefix dan {{PREFIX}}.")
+    return wf, note
+
+
+def _api_retry(fn, attempts: int = 4, base_delay: float = 2.0):
+    """Goi fn() co retry/backoff cho HTTP 429/5xx va loi mang (timeout, dut ket noi)."""
+    last = None
+    for i in range(attempts):
+        try:
+            return fn()
+        except HTTPError as e:
+            code = e.code
+            if code in (429, 500, 502, 503, 504) and i < attempts - 1:
+                delay = base_delay * (2 ** i)
+                log(f"[ve tranh] API HTTP {code} -> thu lai sau {delay:.0f}s ({i + 1}/{attempts})")
+                time.sleep(delay)
+                last = e
+                continue
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            hint = {
+                401: "API key sai hoac khong co quyen",
+                402: "Tai khoan het tien",
+                403: "API key khong duoc dung model nay",
+                404: "Model khong ton tai voi key nay (vd Imagen 3.0 da bi go khoi API) — doi Nguon ve anh sang 'Gemini image' hoac dung 'ComfyUI local'",
+                429: "Het han muc (quota) tao anh cua key nay — bat billing cho key hoac doi sang ComfyUI local",
+            }.get(code, "")
+            raise RuntimeError(f"API ve anh tra loi HTTP {code}{(' - ' + hint) if hint else ''}: {detail}") from None
+        except Exception as e:
+            if i < attempts - 1:
+                delay = base_delay * (2 ** i)
+                log(f"[ve tranh] Loi mang ({e}) -> thu lai sau {delay:.0f}s ({i + 1}/{attempts})")
+                time.sleep(delay)
+                last = e
+                continue
+            raise
+    if last:
+        raise last
+
+
+def generate_image_api(provider: str, img: dict, key: str, prompt: str, ratio: str) -> bytes:
+    """Tao 1 anh qua API (Gemini Imagen / OpenAI) va tra ve bytes anh."""
+    import base64
+
+    provider = (provider or "").strip().lower()
+    if provider in ("gemini", "imagen"):
+        base = (img.get("api_base") or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        model = (img.get("model") or "imagen-3.0-generate-002").strip()
+        ar = {"9:16": "9:16", "16:9": "16:9", "1:1": "1:1", "3:4": "3:4", "4:5": "3:4"}.get(ratio, "9:16")
+        url = f"{base}/models/{model}:predict?key={key}"
+        payload = {"instances": [{"prompt": prompt}],
+                   "parameters": {"sampleCount": 1, "aspectRatio": ar}}
+        try:
+            resp = http_json(url, payload, headers=None, timeout=240)
+        except HTTPError as e:
+            if e.code == 404:
+                # Imagen 3.0 da bi go khoi API voi key moi -> thu model Gemini image
+                log(f"[ve tranh] {model} khong ton tai voi key nay -> thu 'Gemini image' (gemini-2.5-flash-image).")
+                return generate_image_api("gemini-image", dict(img, model="gemini-2.5-flash-image"), key, prompt, ratio)
+            raise
+        preds = resp.get("predictions") or []
+        if not preds:
+            raise RuntimeError(f"Imagen khong tra ve anh: {str(resp)[:300]}")
+        b64 = preds[0].get("bytesBase64Encoded") or ""
+        if not b64:
+            raise RuntimeError(f"Imagen tra ve du lieu la: {str(preds[0])[:200]}")
+        return base64.b64decode(b64)
+    if provider == "openai":
+        base = (img.get("api_base") or "https://api.openai.com/v1").rstrip("/")
+        model = (img.get("model") or "gpt-image-1").strip()
+        size = {"9:16": "1024x1536", "16:9": "1536x1024", "1:1": "1024x1024",
+                "3:4": "1024x1536", "4:5": "1024x1536"}.get(ratio, "1024x1536")
+        payload = {"model": model, "prompt": prompt, "size": size, "n": 1}
+        if model.startswith("dall-e"):
+            payload["response_format"] = "b64_json"
+        resp = http_json(base + "/images/generations", payload,
+                         {"Authorization": "Bearer " + key}, timeout=240)
+        data = resp.get("data") or []
+        if not data:
+            raise RuntimeError(f"OpenAI khong tra ve anh: {str(resp)[:300]}")
+        item = data[0]
+        if item.get("b64_json"):
+            return base64.b64decode(item["b64_json"])
+        if item.get("url"):
+            with urlopen(item["url"], timeout=120) as r:
+                return r.read()
+        raise RuntimeError("Khong doc duoc du lieu anh tu OpenAI.")
+    if provider in ("gemini-image", "gemini_image", "nano", "nano-banana"):
+        base = (img.get("api_base") or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        model = (img.get("model") or "").strip()
+        if not model or model.startswith("imagen"):
+            model = "gemini-2.5-flash-image"
+        text = prompt
+        if ratio:
+            text += f"\n\n(Vẽ ảnh bố cục {ratio}, chất lượng cao.)"
+        url = f"{base}/models/{model}:generateContent?key={key}"
+        payload = {"contents": [{"parts": [{"text": text}]}]}
+        resp = http_json(url, payload, headers=None, timeout=240)
+        cands = resp.get("candidates") or []
+        parts = (((cands[0] or {}).get("content") or {}).get("parts") or []) if cands else []
+        for part in parts:
+            inline = part.get("inlineData") or part.get("inline_data")
+            if inline and inline.get("data"):
+                return base64.b64decode(inline["data"])
+        raise RuntimeError(f"Gemini image khong tra ve anh: {str(resp)[:300]}")
+    raise RuntimeError(f"Nha cung cap ve anh khong ho tro: {provider}")
+
+
+def styled_prompt(cfg: dict, sc: dict) -> str:
+    """Noi prompt cua canh voi style ảnh (tieng Anh) de moi tranh cung mot phong cach."""
+    p = str(sc.get("prompt") or "").strip() or str(sc.get("text") or "").strip()
+    img = cfg.get("image") or {}
+    style = str(img.get("style") or "").strip()
+    if not style:
+        return p
+    if style.lower() in p.lower():
+        return p
+    return f"{p}, {style}" if p else style
 
 
 def stage_images(cfg: dict, pdir: Path) -> None:
@@ -1175,15 +1760,110 @@ def stage_images(cfg: dict, pdir: Path) -> None:
     scenes = json.loads((pdir / "scenes.json").read_text(encoding="utf-8"))
     idir = pdir / "images"
     idir.mkdir(parents=True, exist_ok=True)
+    provider = str(img.get("provider") or "comfyui").strip().lower()
+    total = len(scenes)
     if not img.get("enabled"):
         existing = sorted(p.name for p in idir.glob("*.png"))
         if existing:
             set_stage("images", "skipped", f"dung {len(existing)} anh co san")
             log(f"[ve tranh] Bo qua: dung {len(existing)} anh co san.")
         else:
-            set_stage("images", "skipped", "chua bat ComfyUI, bo qua")
-            log("[ve tranh] Bo qua: ComfyUI chua bat (se loi o buoc dong goi neu thieu anh).")
+            set_stage("images", "skipped", "chua bat ve tranh, bo qua")
+            log("[ve tranh] Bo qua: chua bat ve tranh (se dung anh tam neu co).")
         return
+
+    # ---- API tao anh (Gemini Imagen / Gemini image / OpenAI): KHONG can ComfyUI/GPU ----
+    if provider in ("gemini", "imagen", "gemini-image", "gemini_image", "openai"):
+        missing = [(idx, sc) for idx, sc in enumerate(scenes, 1)
+                   if not (idir / f"{idx:02d}.png").is_file()]
+        if not missing:
+            set_stage("images", "skipped", f"dung {total} anh co san")
+            log(f"[ve tranh] Bo qua: da co du {total} anh.")
+            return
+        key = (img.get("api_key") or "").strip() or str((cfg.get("llm") or {}).get("api_key") or "").strip()
+        if not key:
+            raise RuntimeError("Chua co API key de ve anh. Dien 'API key ve anh' "
+                               "(hoac dung chung key Gemini o phan LLM).")
+        ratio = str(cfg.get("ratio") or "9:16")
+        try:
+            conc = max(1, min(8, int(img.get("concurrency") or 1)))
+        except Exception:
+            conc = 1
+        if len(missing) < total:
+            log(f"[ve tranh] Da co {total - len(missing)}/{total} anh -> chi ve {len(missing)} anh con thieu.")
+        if conc > 1:
+            log(f"[ve tranh] Ve song song {conc} anh cung luc (canh han muc RPM cua key).")
+
+        import threading
+        fail_evt = threading.Event()
+        lock = threading.Lock()
+        initial_done = total - len(missing)
+        counter = {"done": initial_done}
+        t0 = time.time()
+        set_stage("images", "running", f"{initial_done}/{total} cảnh",
+                  progress=initial_done / total if total else 0)
+
+        def draw_one(idx: int, sc: dict) -> None:
+            if STOP_EVENT.is_set() or fail_evt.is_set():
+                return
+            prompt = styled_prompt(cfg, sc)
+            log(f"[ve tranh] Canh {idx}/{total} (API {provider}) ...")
+            data = _api_retry(lambda: generate_image_api(provider, img, key, prompt, ratio))
+            (idir / f"{idx:02d}.png").write_bytes(data)
+            with lock:
+                counter["done"] += 1
+                done = counter["done"]
+                pct = int(done * 100 / total) if total else 100
+                remaining = total - done
+                newly = done - initial_done
+                note = f"{done}/{total} cảnh · {pct}%"
+                if remaining > 0 and newly > 0:
+                    elapsed = time.time() - t0
+                    eta = elapsed / newly * remaining
+                    note += f" · còn ~{eta:.0f}s"
+                set_stage("images", "running", note, progress=done / total if total else 1)
+
+        err = None
+        try:
+            if conc <= 1:
+                for idx, sc in missing:
+                    draw_one(idx, sc)
+            else:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                with ThreadPoolExecutor(max_workers=conc) as ex:
+                    futs = [ex.submit(draw_one, idx, sc) for idx, sc in missing]
+                    try:
+                        for f in as_completed(futs):
+                            f.result()
+                    except Exception:
+                        fail_evt.set()
+                        for f in futs:
+                            f.cancel()
+                        raise
+        except Exception as e:  # noqa: BLE001
+            err = e
+        if err is not None:
+            log(f"[ve tranh] LOI API ve anh: {err}")
+            n_ph = 0
+            w_img = int(cfg.get("width", 1080))
+            h_img = int(cfg.get("height", 1920))
+            for idx, sc in missing:
+                fp = idir / f"{idx:02d}.png"
+                if not fp.is_file():
+                    try:
+                        write_placeholder_png(fp, w_img, h_img, idx, total, sc.get("text", ""))
+                    except Exception:
+                        write_solid_png(fp, w_img, h_img, (40, 60, 90))
+                    n_ph += 1
+            log(f"[ve tranh] -> dung {n_ph} anh TAM cho canh con thieu de van ra duoc draft "
+                "(sua API key/model/quota hoac chuyen sang ComfyUI local roi chay lai).")
+            set_stage("images", "done", f"API loi -> {n_ph} anh tam", progress=1)
+            return
+        set_stage("images", "done", f"{total} anh (API {provider})", progress=1)
+        log(f"[ve tranh] OK: {total} anh da tao bang API {provider}.")
+        return
+
+    # ---- ComfyUI local (workflow SDXL) ----
     raw_wf = (img.get("workflow_file") or "").strip()
     existing = sorted(idir.glob("*.png"))
     if not raw_wf or not Path(raw_wf).is_file():
@@ -1196,16 +1876,24 @@ def stage_images(cfg: dict, pdir: Path) -> None:
             "File .json phai xuat tu ComfyUI o dinh dang API."
         )
     wf_path = Path(raw_wf)
-    workflow = json.loads(wf_path.read_text(encoding="utf-8"))
+    wf_text = wf_path.read_text(encoding="utf-8")
+    try:
+        workflow = json.loads(wf_text)
+    except Exception as ex:
+        raise RuntimeError(f"File workflow khong phai JSON hop le: {wf_path} ({ex})")
+    workflow, wf_note = prepare_workflow(workflow, wf_text)
+    if wf_note.startswith("!"):
+        raise RuntimeError(wf_note[1:])
+    if wf_note:
+        log("[ve tranh] " + wf_note)
     base = img.get("base_url", "").rstrip("/")
-    total = len(scenes)
     seed0 = int(img.get("seed") or 0)
     for idx, sc in enumerate(scenes, 1):
         if STOP_EVENT.is_set():
             raise RuntimeError("Da dung theo yeu cau.")
         log(f"[ve tranh] Canh {idx}/{total} ...")
         wf = _fill(workflow, {
-            "PROMPT": sc.get("prompt", ""),
+            "PROMPT": styled_prompt(cfg, sc),
             "SEED": seed0 + idx if seed0 else 0,
             "PREFIX": f"scene_{idx:02d}",
         })
@@ -1240,6 +1928,135 @@ def stage_images(cfg: dict, pdir: Path) -> None:
     log(f"[ve tranh] OK: {total} anh da tao.")
 
 
+def parse_srt(path: Path) -> list:
+    """Doc file .srt -> [(index, time_line, text_da_gop)]"""
+    raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    cues = []
+    for block in re.split(r"\r?\n\s*\r?\n", raw.strip()):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if len(lines) >= 3 and "-->" in lines[1]:
+            cues.append((lines[0], lines[1], " ".join(lines[2:])))
+    return cues
+
+
+def _wrap_en(text: str, width: int = 42) -> list:
+    import textwrap
+
+    parts = textwrap.wrap(text, width=width, break_long_words=False, break_on_hyphens=False)
+    return parts or [text]
+
+
+def _translate_batch(cfg: dict, batch: list, before: str = "", after: str = "") -> list | None:
+    """Dich 1 lo cue sang tieng Anh; tra ve list cung do dai hoac None neu that bai."""
+    llm = cfg.get("llm") or {}
+    base = (llm.get("base_url") or "").rstrip("/")
+    key = (llm.get("api_key") or "").strip()
+    model = str(llm.get("model") or "").strip()
+    url = base + "/chat/completions"
+    headers = {"Authorization": "Bearer " + key} if key else {}
+    sys_p = (
+        "You are a professional subtitle translator. Translate each subtitle cue into natural, concise "
+        "English suitable for on-screen subtitles. The cues are consecutive fragments of ONE continuous "
+        "story; read the neighboring context lines to get the meaning right, but translate ONLY the cues "
+        "in the JSON array. Keep proper names consistent (use the standard English form if well known). "
+        "Do not add or drop meaning. Return ONLY a JSON array of strings with EXACTLY "
+        f"{len(batch)} items, same order, one translation per item, no numbering, no commentary."
+    )
+    ctx = ""
+    if before:
+        ctx += f"Previous cue (context only, do NOT translate): {before}\n"
+    if after:
+        ctx += f"Next cue (context only, do NOT translate): {after}\n"
+    payload = {
+        "model": llm.get("model"),
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": sys_p},
+            {"role": "user", "content": (ctx + "\n" if ctx else "") + "Cues to translate (JSON array):\n"
+                                        + json.dumps(batch, ensure_ascii=False)},
+        ],
+    }
+    for _attempt in range(2):
+        try:
+            resp, _ = llm_chat(url, payload, headers, llm.get("base_url", ""), model)
+        except Exception as e:  # noqa: BLE001
+            log(f"[phu de] Goi LLM dich loi: {str(e)[:150]}")
+            continue
+        content = (((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        a, b = content.find("["), content.rfind("]")
+        if a >= 0 and b > a:
+            try:
+                arr = json.loads(content[a:b + 1])
+            except Exception:
+                arr = None
+            if isinstance(arr, list) and len(arr) == len(batch) and all(isinstance(x, str) for x in arr):
+                return [x.strip() for x in arr]
+        payload["messages"] = list(payload["messages"]) + [
+            {"role": "assistant", "content": content or "(rong)"},
+            {"role": "user", "content": f"Hay tra ve DUNG mang JSON gom {len(batch)} chuoi tieng Anh, "
+                                        "cung thu tu, chi JSON, khong giai thich."},
+        ]
+    return None
+
+
+def translate_srt(cfg: dict, pdir: Path, dst_lang: str = "en") -> str:
+    """Tao ban phu de tieng Anh song song (subtitles_en.srt) cung moc thoi gian voi subtitles.srt."""
+    pdir = Path(pdir)
+    src = pdir / "subtitles.srt"
+    if not src.is_file():
+        return ""
+    dst = pdir / f"subtitles_{dst_lang}.srt"
+    if dst.is_file() and dst.stat().st_mtime >= src.stat().st_mtime:
+        return str(dst)
+    lang = read_lang(pdir, None, "vi")
+    if lang == dst_lang:
+        return ""  # kich ban da la tieng Anh -> khong can ban dich
+    llm = cfg.get("llm") or {}
+    if not llm.get("enabled") and not (llm.get("api_key") or "").strip():
+        log("[phu de] Bo qua ban tieng Anh (chua bat AI / chua co API key).")
+        return ""
+    cues = parse_srt(src)
+    if not cues:
+        return ""
+    texts = [c[2] for c in cues]
+    log(f"[phu de] Dich {len(texts)} cau phu de sang tieng Anh ({dst_lang}) ...")
+    out = []
+    B = 30
+    for i in range(0, len(texts), B):
+        batch = texts[i:i + B]
+        before = texts[i - 1] if i > 0 else ""
+        after = texts[i + len(batch)] if i + len(batch) < len(texts) else ""
+        tr = _translate_batch(cfg, batch, before, after)
+        if tr is None:
+            # thu lai tung cau de khong mat ca lo
+            tr = []
+            for k, t in enumerate(batch):
+                b1 = texts[i + k - 1] if i + k > 0 else ""
+                a1 = texts[i + k + 1] if i + k + 1 < len(texts) else ""
+                one = _translate_batch(cfg, [t], b1, a1)
+                tr.append(one[0] if one else t)
+        out.extend(tr)
+    lines = []
+    for k, ((_idx, tline, _orig), en) in enumerate(zip(cues, out), 1):
+        lines.append(str(k))
+        lines.append(tline)
+        lines.append("\n".join(_wrap_en(en)))
+        lines.append("")
+    dst.write_text("\n".join(lines), encoding="utf-8-sig")
+    log(f"[phu de] Da tao ban tieng Anh: {dst}")
+    return str(dst)
+
+
+def capcut_projects_dir():
+    """Thu muc draft cua CapCut/Jianying PC neu co, khong co -> None."""
+    appdata = Path(os.environ.get("APPDATA", ""))
+    for c in (appdata / "CapCut" / "User Data" / "Projects" / "Comfy",
+              appdata / "JianyingPro" / "User Data" / "Projects" / "Comfy"):
+        if c.is_dir():
+            return c
+    return None
+
+
 def stage_draft(cfg: dict, pdir: Path, draft_name: str = "") -> dict:
     pdir = Path(pdir)
     set_stage("draft", "running", pdir.name)
@@ -1251,23 +2068,36 @@ def stage_draft(cfg: dict, pdir: Path, draft_name: str = "") -> dict:
         "--fps", str(cfg.get("fps", 30)),
         "--zoom-start", str(cfg.get("zoom_start", 1.0)),
         "--zoom-end", str(cfg.get("zoom_end", 1.10)),
+        "--cps", str(float((cfg.get("parts") or {}).get("cps") or 14)),
     ]
     name = draft_name or str(cfg.get("draft_name") or "").strip() or pretty_name(pdir)
     if name:
         cmd += ["--draft-name", name]
-    if cfg.get("output_dir"):
-        cmd += ["--output-dir", str(cfg["output_dir"])]
+    out_dir = str(cfg.get("output_dir") or "").strip()
+    if out_dir:
+        cmd += ["--output-dir", out_dir]
+    elif not capcut_projects_dir():
+        # Khong can CapCut PC: luu draft ngay trong thu muc du an
+        out_dir = str(pdir / "draft")
+        cmd += ["--output-dir", out_dir]
+        log(f"[draft] Khong thay thu muc CapCut PC -> luu draft trong thu muc du an: {out_dir}")
     if cfg.get("replace", True):
         cmd += ["--replace"]
     rc = run_cmd(cmd, HERE, "draft")
     if rc != 0:
         raise RuntimeError(f"draft_builder thoat voi ma loi {rc}")
     srt = pdir / "subtitles.srt"
+    srt_en = ""
+    try:
+        srt_en = translate_srt(cfg, pdir, "en")
+    except Exception as e:  # noqa: BLE001
+        log(f"[phu de] Khong tao duoc ban tieng Anh: {str(e)[:150]}")
     res = {
         "project_dir": str(pdir),
         "draft_name": name or pdir.name,
-        "output_dir": str(cfg.get("output_dir") or "thu muc Projects cua CapCut"),
+        "output_dir": out_dir or str(capcut_projects_dir() or ""),
         "srt": str(srt) if srt.exists() else "",
+        "srt_en": srt_en,
     }
     return res
 
@@ -1339,16 +2169,14 @@ def job_worker(cfg: dict) -> None:
         stage_script(cfg, pdir)
         if STOP_EVENT.is_set():
             raise RuntimeError("Da dung theo yeu cau.")
-        # Buoc nao dang tat thi tao media TAM (im lang / anh mau) de van ra duoc draft
+        # Buoc nao dang tat thi tao media TAM anh mau de van ra duoc draft (KHONG tao audio im lang)
         tts_on = bool((cfg.get("tts") or {}).get("enabled"))
         img_on = bool((cfg.get("image") or {}).get("enabled"))
         if parts_enabled(cfg) and list_part_dirs(pdir):
             dirs = list_part_dirs(pdir)
             log(f"=== CHIA PART: {len(dirs)} phan -> moi phan 1 draft/video rieng ===")
             if not tts_on:
-                n_a, _ = fill_missing_media_all(cfg, pdir, do_audio=True, do_image=False)
-                if n_a:
-                    log(f"[he thong] Chua bat tao giong doc -> tao {n_a} file audio IM LANG (media tam) de do thoi luong.")
+                log("[he thong] Khong tao giong doc -> do dai moi canh uoc tinh theo so chu (SRT khop video anh).")
             stage_tts_all(cfg, pdir)
             if STOP_EVENT.is_set():
                 raise RuntimeError("Da dung theo yeu cau.")
@@ -1367,10 +2195,10 @@ def job_worker(cfg: dict) -> None:
                     "parts": results,
                 }
         else:
-            if not (tts_on and img_on):
-                n_a, n_i = fill_missing_media_all(cfg, pdir, do_audio=not tts_on, do_image=not img_on)
-                if n_a or n_i:
-                    log(f"[he thong] Media tam: {n_a} audio im lang, {n_i} anh mau (buoc tuong ung dang tat).")
+            if not img_on:
+                _, n_i = fill_missing_media_all(cfg, pdir, do_audio=False, do_image=True)
+                if n_i:
+                    log(f"[he thong] Chua bat ve tranh -> tao {n_i} anh mau tam.")
             stage_tts(cfg, pdir)
             if STOP_EVENT.is_set():
                 raise RuntimeError("Da dung theo yeu cau.")
@@ -1556,11 +2384,23 @@ def prepare_cfg(cfg: dict) -> dict:
             if (cfg.get("story") or "").strip() and cfg.get("auto_split", True):
                 log("[he thong] Se tu chia canh theo cau (chat luong prompt thap hon khi dung AI).")
     img = cfg.get("image")
-    if isinstance(img, dict) and img.get("enabled"):
-        wf = (img.get("workflow_file") or "").strip()
-        if not wf or not Path(wf).is_file():
-            img["enabled"] = False
-            log("[he thong] Chua chon file workflow ComfyUI -> tat buoc ve tranh.")
+    if isinstance(img, dict):
+        provider = str(img.get("provider") or "comfyui").strip().lower()
+        if provider in ("gemini", "imagen", "gemini-image", "gemini_image", "openai"):
+            key = (img.get("api_key") or "").strip() or str((cfg.get("llm") or {}).get("api_key") or "").strip()
+            if not key:
+                if img.get("enabled"):
+                    log("[he thong] Chua co API key ve anh -> tat buoc ve tranh (dien API key o phan 'Ve tranh bang AI').")
+                img["enabled"] = False
+            else:
+                if not img.get("enabled"):
+                    img["enabled"] = True
+                    log(f"[he thong] Co API key ve anh -> tu bat ve tranh bang API {provider} (khong can ComfyUI/GPU).")
+        elif img.get("enabled"):
+            wf = (img.get("workflow_file") or "").strip()
+            if not wf or not Path(wf).is_file():
+                img["enabled"] = False
+                log("[he thong] Chua chon file workflow ComfyUI -> tat buoc ve tranh.")
     tts = cfg.get("tts")
     if isinstance(tts, dict) and tts.get("enabled"):
         ra = (tts.get("ref_audio") or "").strip()
@@ -1570,13 +2410,117 @@ def prepare_cfg(cfg: dict) -> dict:
     return cfg
 
 
+def check_setup(cfg: dict) -> list:
+    """Kiem tra 3 duong dan + service, tra ve danh sach muc de hien thi truoc khi chay."""
+    import wave
+
+    out = []
+
+    def add(name, level, msg, ok):
+        out.append({"name": name, "level": level, "msg": msg, "ok": ok})
+
+    root = Path(str(cfg.get("project_dir") or ".")).expanduser()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        test = root / ".write_test"
+        test.write_text("x", encoding="utf-8")
+        test.unlink()
+        add("Thu muc du an", "ok", str(root), True)
+    except Exception as ex:
+        add("Thu muc du an", "err", f"{root} -> khong ghi duoc ({ex})", False)
+
+    od = (cfg.get("output_dir") or "").strip()
+    if od:
+        p = Path(od).expanduser()
+        add("Thu muc xuat draft", "ok" if p.is_dir() else "warn",
+            f"{p} ({'co san' if p.is_dir() else 'chua ton tai - se tao khi chay'})", p.is_dir())
+    else:
+        found = capcut_projects_dir()
+        add("Thu muc CapCut", "ok",
+            str(found) if found else "khong thay CapCut PC (khong bat buoc) -> draft se luu trong thu muc du an/draft", True)
+
+    tts = cfg.get("tts") or {}
+    if not tts.get("enabled"):
+        add("Giong mau (GPT-SoVITS)", "skip", "dang tat buoc tao giong doc", True)
+    else:
+        ra = (tts.get("ref_audio") or "").strip()
+        p = Path(ra).expanduser() if ra else None
+        if not ra or not p.is_file():
+            add("Giong mau (GPT-SoVITS)", "err", f"khong thay file: {ra or '(trong)'}", False)
+        else:
+            dur = 0.0
+            try:
+                if p.suffix.lower() == ".wav":
+                    with wave.open(str(p), "rb") as w:
+                        dur = w.getnframes() / float(w.getframerate() or 1)
+                add("Giong mau (GPT-SoVITS)", "ok", (f"{p.name} — {dur:.1f}s" if dur else p.name), True)
+                if dur and (dur < 3 or dur > 12):
+                    add("Do dai giong mau", "warn", f"{dur:.1f}s — nen dung 5-10s de giong on dinh", False)
+            except Exception as ex:
+                add("Giong mau (GPT-SoVITS)", "warn", f"{p.name} — khong doc duoc wav ({ex})", True)
+        if not (tts.get("prompt_text") or "").strip():
+            add("Cau noi trong file mau", "warn",
+                "dang trong — GPT-SoVITS can dung cau nay de bam giong (nhap dung y nguyen van)", False)
+        base = (tts.get("base_url") or "").strip()
+        alive = bool(base) and probe(base, 0.8)
+        add("Service GPT-SoVITS", "ok" if alive else "warn",
+            f"{base} {'dang chay' if alive else 'chua thay (mo api_v2.py cong 9880)'}", alive)
+
+    img = cfg.get("image") or {}
+    provider = str(img.get("provider") or "comfyui").strip().lower()
+    if not img.get("enabled"):
+        add("Ve tranh", "skip", "dang tat buoc ve tranh", True)
+    elif provider in ("gemini", "imagen", "gemini-image", "gemini_image", "openai"):
+        key = (img.get("api_key") or "").strip() or str((cfg.get("llm") or {}).get("api_key") or "").strip()
+        default_model = {"openai": "gpt-image-1", "gemini-image": "gemini-2.5-flash-image",
+                         "gemini_image": "gemini-2.5-flash-image"}.get(provider, "imagen-3.0-generate-002")
+        model = (img.get("model") or default_model).strip()
+        add(f"Ve tranh (API {provider})", "ok" if key else "err",
+            f"{model} — {'da co API key' if key else 'thieu API key (dien o phan Ve tranh hoac LLM)'}", bool(key))
+    else:
+        wf = (img.get("workflow_file") or "").strip()
+        p = Path(wf).expanduser() if wf else None
+        if not wf or not p.is_file():
+            add("Workflow ComfyUI", "err", f"khong thay file: {wf or '(trong)'}", False)
+        else:
+            try:
+                raw = p.read_text(encoding="utf-8")
+                _wf, note = prepare_workflow(json.loads(raw), raw)
+                if note.startswith("!"):
+                    add("Workflow ComfyUI", "err", f"{p.name} — {note[1:]}", False)
+                else:
+                    add("Workflow ComfyUI", "ok", f"{p.name} — {note or 'da co placeholder san'}", True)
+            except Exception as ex:
+                add("Workflow ComfyUI", "err", f"{p.name} — khong phai JSON hop le ({ex})", False)
+        base = (img.get("base_url") or "").strip()
+        alive = bool(base) and probe(base, 0.8)
+        add("Service ComfyUI", "ok" if alive else "warn",
+            f"{base} {'dang chay' if alive else 'chua thay (chay main.py cong 8188)'}", alive)
+
+    llm = cfg.get("llm") or {}
+    if not llm.get("enabled"):
+        add("AI tom tat", "skip", "dang tat — se tu chia canh theo cau", True)
+    else:
+        base = (llm.get("base_url") or "").strip()
+        host = urlparse(base).hostname or ""
+        if is_local_host(host):
+            alive = probe(base, 0.8)
+            add("AI tom tat", "ok" if alive else "warn",
+                f"{base} {'dang chay' if alive else 'chua thay model local -> se tu chia canh'}", alive)
+        else:
+            key = (llm.get("api_key") or "").strip()
+            add("AI tom tat", "ok" if key else "err",
+                f"{host} — {'da co API key' if key else 'thieu API key'}", bool(key))
+    return out
+
+
 def start_job(cfg: dict) -> tuple[bool, str]:
     with LOCK:
         if STATE["state"] in ("running", "stopping"):
             return False, "Dang chay mot tien trinh khac."
         STOP_EVENT.clear()
         STATE["state"] = "running"
-        STATE["stages"] = {k: {"status": "pending", "note": ""} for k in STEP_NAMES}
+        STATE["stages"] = {k: {"status": "pending", "note": "", "progress": 0} for k in STEP_NAMES}
         STATE["logs"] = []
         STATE["result"] = None
         STATE["started_at"] = time.time()
@@ -1606,6 +2550,38 @@ def stop_job() -> None:
             pass
 
 
+def preview_cmd(cfg: dict, d) -> list:
+    """Lenh ffmpeg dung MP4 cho 1 thu muc (1 phan hoac ca truyen)."""
+    return [
+        sys.executable, str(HERE / "preview_video.py"),
+        "--project-dir", str(d),
+        "--width", str(int(cfg.get("width") or 1080)),
+        "--height", str(int(cfg.get("height") or 1920)),
+        "--fps", str(int(cfg.get("fps") or 30)),
+        "--zoom-start", str(cfg.get("zoom_start") or 1.0),
+        "--zoom-end", str(cfg.get("zoom_end") or 1.04),
+        "--fit", str(cfg.get("fit") or "crop"),
+        "--cps", str(float((cfg.get("parts") or {}).get("cps") or 14)),
+    ]
+
+
+def preview_fresh(d) -> bool:
+    """MP4 da co va moi hon moi file cua du an (khong can render lai)."""
+    from pathlib import Path as _P
+
+    d = _P(d)
+    out = d / "preview.mp4"
+    if not out.is_file():
+        return False
+    mt = out.stat().st_mtime
+    files = [d / "scenes.json"]
+    files += list((d / "audio").glob("*")) + list((d / "images").glob("*"))
+    for p in files:
+        if p.is_file() and p.stat().st_mtime > mt:
+            return False
+    return True
+
+
 # ----------------------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
     server_version = "StoryVideoTool/1.0"
@@ -1613,11 +2589,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet
         pass
 
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    def _send(self, code: int, body: bytes, ctype: str, headers: dict = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1642,6 +2620,26 @@ class Handler(BaseHTTPRequestHandler):
             self._json(snapshot())
         elif self.path == "/api/detect":
             self._json(detect_services())
+        elif self.path == "/api/check":
+            self._json({"checks": check_setup(load_config())})
+        elif self.path.startswith("/api/get"):
+            q = parse_qs(urlparse(self.path).query)
+            raw = (q.get("path") or [""])[0]
+            cfg = load_config()
+            base = Path(str(cfg.get("project_dir") or ".")).expanduser().resolve()
+            try:
+                p = Path(raw).expanduser().resolve()
+                ok = p.is_file() and (p == base or base in p.parents)
+            except Exception:
+                ok = False
+            if not ok:
+                self._json({"error": "not found"}, 404)
+                return
+            name = (q.get("name") or [p.name])[0] or p.name
+            suf = p.suffix.lower()
+            ctype = "video/mp4" if suf == ".mp4" else "application/zip" if suf == ".zip" else "application/octet-stream"
+            self._send(200, p.read_bytes(), ctype,
+                       {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -1787,6 +2785,7 @@ class Handler(BaseHTTPRequestHandler):
                     "--zoom-start", str(cfg.get("zoom_start") or 1.0),
                     "--zoom-end", str(cfg.get("zoom_end") or 1.10),
                     "--fit", str(cfg.get("fit") or "crop"),
+                    "--cps", str(float((cfg.get("parts") or {}).get("cps") or 14)),
                 ]
                 rc = run_cmd(cmd, HERE, "preview")
                 out = d / "preview.mp4"
@@ -1795,6 +2794,43 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": ok, "count": len(outs), "items": outs,
                         "path": outs[0]["path"] if len(outs) == 1 else "",
                         "exists": outs[0]["exists"] if len(outs) == 1 else True})
+        elif self.path == "/api/download":
+            cfg = load_config()
+            if STATE["state"] in ("running", "stopping"):
+                self._json({"ok": False, "msg": "Dang chay tien trinh — doi xong roi bam Tai ve."}, 409)
+                return
+            pdir = resolve_project_dir(cfg)
+            dirs = list_part_dirs(pdir) if parts_enabled(cfg) else []
+            targets = dirs or ([pdir] if (pdir / "scenes.json").exists() else [])
+            if not targets:
+                self._json({"ok": False, "msg": "Chua co du an — hay bam 'Bat dau' truoc."}, 400)
+                return
+            outs = []
+            for k, d in enumerate(targets, 1):
+                if not preview_fresh(d):
+                    rc = run_cmd(preview_cmd(cfg, d), HERE, "tai")
+                    if rc != 0 or not (d / "preview.mp4").is_file():
+                        self._json({"ok": False, "msg": f"Khong tao duoc MP4 cho {d.name}."}, 500)
+                        return
+                base_name = slugify(str(cfg.get("story_title") or pdir.name or cfg.get("draft_name") or "video"), 40)
+                nm = f"{base_name}.mp4" if len(targets) == 1 else f"{base_name} - P{k}.mp4"
+                outs.append({"name": nm, "path": d / "preview.mp4"})
+            if len(outs) == 1:
+                o = outs[0]
+                urls = [{"name": o["name"], "file": str(o["path"]),
+                         "url": "/api/get?" + urlencode({"path": str(o["path"]), "name": o["name"]})}]
+            else:
+                zpath = pdir / "mp4_tat_ca.zip"
+                if zpath.exists():
+                    zpath.unlink()
+                with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+                    for o in outs:
+                        z.write(o["path"], o["name"])
+                zname = slugify(str(cfg.get("story_title") or pdir.name), 40) + "_mp4.zip"
+                urls = [{"name": zname, "file": str(zpath),
+                         "url": "/api/get?" + urlencode({"path": str(zpath), "name": zname})}]
+            log(f"[tai] Xuat {len(outs)} MP4 -> {'1 file zip' if len(outs) > 1 else outs[0]['name']}")
+            self._json({"ok": True, "urls": urls, "count": len(outs)})
         elif self.path == "/api/fill":
             cfg = load_config()
             pdir = resolve_project_dir(cfg)
@@ -1806,10 +2842,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 na = ni = 0
                 for d in targets:
-                    a, b = fill_missing_media(d, int(cfg.get("width") or 1080), int(cfg.get("height") or 1920))
+                    a, b = fill_missing_media(d, int(cfg.get("width") or 1080), int(cfg.get("height") or 1920),
+                                              do_audio=False, do_image=True)
                     na += a
                     ni += b
-                log(f"[tam] Tao media tam: {na} audio im lang, {ni} anh mau -> {pdir} ({len(targets)} phan)")
+                log(f"[tam] Tao media tam: {ni} anh mau -> {pdir} ({len(targets)} phan)")
                 self._json({"ok": True, "audio": na, "images": ni, "parts": len(targets)})
             except Exception as e:
                 self._json({"ok": False, "msg": str(e)}, 500)
@@ -1855,10 +2892,8 @@ PAGE = r"""<!doctype html>
   button{border:0;border-radius:10px;padding:12px 18px;font:inherit;font-weight:600;cursor:pointer;color:#fff}
   button:disabled{opacity:.4;cursor:not-allowed}
   #btnStart{background:var(--ok);flex:2}
+  #btnDownload{background:#2563eb;flex:1.4}
   #btnStop{background:var(--err);flex:1}
-  #btnSample{background:#374151;padding:8px 12px;font-weight:500;font-size:12px}
-  #btnFill{background:#374151;padding:8px 12px;font-weight:500;font-size:12px}
-  #btnPreview{background:#7c3aed;padding:8px 12px;font-weight:500;font-size:12px}
   .hint{font-size:12px;color:var(--dim);margin-top:4px}
   .okline{color:#86efac}
   .mini{background:#334155;padding:7px 10px;font-size:12px;font-weight:500;border-radius:8px;margin:8px 6px 0 0}
@@ -1869,9 +2904,11 @@ PAGE = r"""<!doctype html>
   .switch{display:flex;align-items:center;gap:8px;margin:8px 0 0;font-size:13px;color:var(--txt)}
   .switch input{width:auto}
   ol.stages{list-style:none;padding:0;margin:0}
-  ol.stages li{display:flex;align-items:center;gap:10px;padding:8px 4px;border-bottom:1px dashed var(--line)}
+  ol.stages li{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:8px 4px;border-bottom:1px dashed var(--line)}
   ol.stages li:last-child{border-bottom:0}
   .ic{width:20px;text-align:center;font-weight:700}
+  .stbar{flex-basis:100%;height:4px;background:#1a2230;border-radius:3px;overflow:hidden;margin:2px 0 0 30px;width:calc(100% - 30px)}
+  .stbar i{display:block;height:100%;background:linear-gradient(90deg,#3b82f6,#22d3ee);border-radius:3px;transition:width .4s ease}
   .st-pending{color:#4b5563}.st-running{color:#60a5fa}.st-done{color:var(--ok)}
   .st-skipped{color:var(--warn)}.st-error{color:var(--err)}
   .st-note{font-size:12px;color:var(--dim)}
@@ -1915,15 +2952,16 @@ PAGE = r"""<!doctype html>
     <div class="switch"><input type="checkbox" id="parts_enabled"><span>Chia truyện thành nhiều PHẦN — mỗi phần là 1 video riêng</span></div>
     <div class="row">
       <div><label>Số phần (0 = AI tự chia)</label><input type="number" id="parts_count" value="0"></div>
-      <div><label>Thời lượng mỗi phần (giây)</label><input type="number" id="parts_seconds" value="60"></div>
+      <div><label>Thời lượng mỗi video (giây)</label><input type="number" id="parts_seconds" value="60"></div>
       <div><label>Tốc độ đọc (ký tự/giây)</label><input type="number" id="parts_cps" step="0.5" value="14"></div>
     </div>
-    <div class="hint">AI chia kịch bản thành các phần, mỗi phần dài cỡ thời lượng bạn nhập (~<b>số giây × tốc độ đọc</b> ký tự),
-      kết thúc ở tình tiết gây tò mò để người xem đón phần sau. Mỗi phần có thư mục <code>part_01</code>, <code>part_02</code>…
-      với draft CapCut + MP4 riêng. Sau khi tạo giọng đọc, tool <b>đo lại thời lượng thật</b> và chuyển cảnh cuối sang phần sau
-      nếu phần đó dài quá 120% mục tiêu. Tốc độ đọc thực tế: tiếng Việt ~13–15, tiếng Anh ~15–17 ký tự/giây.<br>
-      <b>Lưu ý:</b> nhập <b>Số phần ≥ 1</b> là tự bật chế độ này, không cần tick ô. Nếu tổng nội dung ngắn hơn
-      (số phần × thời lượng) thì tool ưu tiên <b>thời lượng</b> — sẽ ra ít phần hơn hoặc phần ngắn hơn, và ghi cảnh báo vào log.</div>
+    <div class="hint"><b>Thời lượng video (ô "Thời lượng mỗi video")</b> dùng cho <b>cả khi không chia phần</b>:
+      AI được yêu cầu viết kịch bản đủ dài để video ra cỡ số giây đó (~<b>số giây × tốc độ đọc</b> ký tự, ~số giây ÷ 6 cảnh);
+      nếu kịch bản đầu tiên ngắn hơn 70% mục tiêu, tool tự yêu cầu AI <b>viết lại đầy đủ hơn</b> lần nữa và ghi rõ trong log
+      khi không đủ nội dung. Đặt <b>0</b> = để AI tự quyết theo truyện.<br>
+      <b>Chia nhiều phần:</b> tick ô trên (hoặc nhập Số phần ≥ 1) → mỗi phần 1 video riêng dài cỡ thời lượng đó,
+      thư mục <code>part_01</code>, <code>part_02</code>… Sau khi tạo giọng đọc, tool <b>đo lại thời lượng thật</b> và chuyển cảnh
+      sang phần sau nếu lệch &gt;20%. Tốc độ đọc thực tế: tiếng Việt ~13–15, tiếng Anh ~15–17 ký tự/giây.</div>
     <label>Ghi draft vào (chế độ test — bỏ trống = thư mục Projects của CapCut)</label>
     <input type="text" id="output_dir" placeholder="bỏ trống để ghi thật vào CapCut">
     <label>Khung hình video (định dạng đăng mạng xã hội)</label>
@@ -1999,23 +3037,55 @@ PAGE = r"""<!doctype html>
     </details>
 
     <details>
-      <summary>Vẽ tranh (ComfyUI / SDXL)</summary>
+      <summary>Vẽ tranh (API tự động / ComfyUI)</summary>
       <div class="inner">
         <div class="switch"><input type="checkbox" id="image_enabled"><span>Bật</span></div>
         <div class="hint" id="imgDetect"></div>
-        <label>API Base URL</label><input type="text" id="image_base_url" placeholder="http://127.0.0.1:8188">
-        <label>File workflow (API format)</label><input type="text" id="image_workflow_file" placeholder="D:\\comfy\\workflow_api.json">
-        <div class="hint">Workflow phải có placeholder <code>{{PROMPT}}</code>, <code>{{SEED}}</code>, <code>{{PREFIX}}</code> trong các ô tương ứng.</div>
-        <label>Seed gốc (0 = giữ nguyên trong workflow)</label><input type="number" id="image_seed" value="0">
+        <label>Nguồn vẽ ảnh</label>
+        <select id="image_provider">
+          <option value="gemini">Google Imagen (API — Imagen 3.0 đã ngừng với key mới, lỗi 404 sẽ tự thử Gemini image)</option>
+          <option value="gemini-image">Gemini image / nano banana (API — dùng chung key Gemini)</option>
+          <option value="comfyui">ComfyUI local (workflow SDXL)</option>
+          <option value="openai">OpenAI (gpt-image-1 / DALL·E)</option>
+        </select>
+        <div id="imgProviderNote" class="hint"></div>
+        <div id="imgApiBox">
+          <label>API key vẽ ảnh (chỉ cần khi nguồn là Google Imagen / Gemini image / OpenAI; để trống = dùng chung key Gemini ở phần LLM)</label>
+          <input type="password" id="image_api_key" placeholder="dán API key...">
+          <label>Model vẽ ảnh</label>
+          <input type="text" id="image_model" placeholder="imagen-3.0-generate-002">
+          <label>API Base URL (ít khi cần đổi)</label>
+          <input type="text" id="image_api_base" placeholder="https://generativelanguage.googleapis.com/v1beta">
+          <label>Số ảnh vẽ song song (1 = tuần tự/an toàn; tăng nếu key đủ hạn mức)</label>
+          <input type="number" id="image_concurrency" value="1" min="1" max="8">
+          <div class="hint">Chọn <b>Google Imagen</b> để chạy 100% tự động, không cần cài ComfyUI/GPU — chỉ cần API key Gemini
+            (<a href="https://aistudio.google.com/apikey" target="_blank">aistudio.google.com/apikey</a>). Ảnh vẽ theo đúng
+            <code>prompt</code> từng cảnh do Gemini tạo. Nếu key để trống, tool dùng chung key ở phần LLM.</div>
+        </div>
+        <div id="imgComfyBox">
+          <label>API Base URL (ComfyUI)</label><input type="text" id="image_base_url" placeholder="http://127.0.0.1:8188">
+          <label>File workflow (API format)</label><input type="text" id="image_workflow_file" placeholder="D:\\comfy\\workflow_api.json">
+          <div class="hint">Xuất từ ComfyUI bằng <b>Save (API Format)</b> — không cần sửa tay: tool tự gắn prompt/seed/tên file
+            vào node <code>KSampler</code>, <code>SaveImage</code>, <code>CLIPTextEncode</code>. Nếu muốn chỉ định chỗ khác thì
+            dán tay <code>{{PROMPT}}</code>, <code>{{SEED}}</code>, <code>{{PREFIX}}</code> vào ô tương ứng.</div>
+          <label>Seed gốc (0 = giữ nguyên trong workflow)</label><input type="number" id="image_seed" value="0">
+        </div>
+        <label style="margin-top:12px">Phong cách ảnh (style prompt tiếng Anh — tự nối vào sau prompt mỗi cảnh)</label>
+        <textarea id="image_style" style="min-height:70px" placeholder="2D cartoon illustration, thick black ink outlines, ..."></textarea>
+        <div class="hint">Áp dụng cho mọi nguồn vẽ (Imagen / Gemini / ComfyUI / OpenAI). Mặc định là phong cách
+          truyện tranh nét viền đen, bảng màu tối + điểm vàng (giống video mẫu). Để trống = dùng nguyên prompt cảnh.</div>
       </div>
     </details>
 
     <div class="btns">
       <button id="btnStart">▶ Bắt đầu</button>
+      <button id="btnDownload">⬇ Tải về MP4</button>
       <button id="btnStop" disabled>■ Dừng</button>
     </div>
-    <div style="margin-top:10px"><button id="btnSample">Tạo dự án mẫu</button> <button id="btnFill">Tạo media tạm (thử nhanh)</button> <button id="btnPreview">🎬 Render MP4 xem trước</button> <button id="btnResplit">🔀 Chia lại phần theo thời lượng</button></div>
-    <div class="hint">"Tạo media tạm": sinh audio im lặng + ảnh màu cho mọi cảnh còn thiếu, để xem được video hoàn chỉnh khi chưa có voice/ảnh thật. "Render MP4": xuất preview.mp4 bằng ffmpeg (có zoom) — xem được trên máy này dù không có CapCut.</div>
+    <div class="hint">Chọn dữ liệu ở 3 mục trên (Soạn kịch bản / Tạo giọng đọc / Vẽ tranh) → bấm <b>▶ Bắt đầu</b>:
+      tool tự phân tích truyện, chia cảnh/phần theo thời lượng bạn đặt rồi dựng xong dự án.
+      Xong thì bấm <b>⬇ Tải về MP4</b> để lấy video (1 phần = 1 file .mp4; nhiều phần = 1 file .zip chứa tất cả .mp4).
+      <b>■ Dừng</b> để ngừng giữa chừng.</div>
   </section>
 
   <section class="card">
@@ -2028,12 +3098,12 @@ PAGE = r"""<!doctype html>
 </main>
 <script>
 const IDS = ["project_dir","story","draft_name","output_dir","width","height","fps","zoom_start","zoom_end","replace"];
-const CLIENT_BUILD = "__BUILD__";
+const CLIENT_BUILD = "2026-12-30 19:00";
 let staleWarned = false;
 const LLM = {enabled:"llm_enabled", base_url:"llm_base_url", api_key:"llm_api_key", model:"llm_model", scene_count:"llm_scene_count"};
 const TTS = {enabled:"tts_enabled", base_url:"tts_base_url", ref_audio:"tts_ref_audio", prompt_text:"tts_prompt_text", text_lang:"tts_text_lang", prompt_lang:"tts_prompt_lang"};
-const IMG = {enabled:"image_enabled", base_url:"image_base_url", workflow_file:"image_workflow_file", seed:"image_seed"};
-const LABELS = {script:"Soạn kịch bản (LLM)", tts:"Tạo giọng đọc (GPT-SoVITS)", images:"Vẽ tranh (ComfyUI)", draft:"Đóng gói draft CapCut"};
+const IMG = {enabled:"image_enabled", provider:"image_provider", base_url:"image_base_url", workflow_file:"image_workflow_file", seed:"image_seed", api_key:"image_api_key", model:"image_model", api_base:"image_api_base"};
+const LABELS = {script:"Soạn kịch bản (LLM)", tts:"Tạo giọng đọc (GPT-SoVITS)", images:"Vẽ tranh (API/ComfyUI)", draft:"Đóng gói draft CapCut"};
 const ICONS = {pending:["○","st-pending"], running:["◐","st-running"], done:["✔","st-done"], skipped:["↷","st-skipped"], error:["✖","st-error"]};
 const $ = id => document.getElementById(id);
 let lastLogLen = 0;
@@ -2081,9 +3151,16 @@ function fillForm(cfg){
   $("tts_text_lang").value = cfg.tts.text_lang || "auto";
   $("tts_prompt_lang").value = cfg.tts.prompt_lang || "vi";
   $("image_enabled").checked = !!cfg.image.enabled;
+  $("image_provider").value = cfg.image.provider || "gemini";
   $("image_base_url").value = cfg.image.base_url || "";
   $("image_workflow_file").value = cfg.image.workflow_file || "";
   $("image_seed").value = cfg.image.seed || 0;
+  $("image_api_key").value = cfg.image.api_key || "";
+  $("image_model").value = cfg.image.model || "";
+  $("image_api_base").value = cfg.image.api_base || "";
+  $("image_concurrency").value = cfg.image.concurrency || 1;
+  $("image_style").value = cfg.image.style || "";
+  updateImageProvider();
   $("projHint").textContent = cfg.project_dir || "";
   resolveHint();
 }
@@ -2135,8 +3212,12 @@ function collect(){
   cfg.prompt_extra = $("prompt_extra").value.trim();
   cfg.tts = {enabled:$("tts_enabled").checked, base_url:$("tts_base_url").value.trim(), ref_audio:$("tts_ref_audio").value.trim(),
              prompt_text:$("tts_prompt_text").value, text_lang:$("tts_text_lang").value, prompt_lang:$("tts_prompt_lang").value};
-  cfg.image = {enabled:$("image_enabled").checked, base_url:$("image_base_url").value.trim(),
-               workflow_file:$("image_workflow_file").value.trim(), seed:+$("image_seed").value || 0};
+  cfg.image = {enabled:$("image_enabled").checked, provider:$("image_provider").value,
+               base_url:$("image_base_url").value.trim(),
+               workflow_file:$("image_workflow_file").value.trim(), seed:+$("image_seed").value || 0,
+               api_key:$("image_api_key").value, model:$("image_model").value.trim(),
+               api_base:$("image_api_base").value.trim(), concurrency:+$("image_concurrency").value || 1,
+               style:$("image_style").value.trim()};
   return cfg;
 }
 
@@ -2175,6 +3256,13 @@ function renderStages(stages){
     const [ic, cls] = ICONS[s.status] || ICONS.pending;
     li.innerHTML = `<span class="ic ${cls}">${ic}</span><span>${LABELS[k]}</span>
       <span style="flex:1"></span><span class="st-note">${s.note || ""}</span>`;
+    const pr = (typeof s.progress === "number") ? Math.max(0, Math.min(1, s.progress)) : 0;
+    if ((s.status === "running" || s.status === "done") && pr > 0){
+      const bar = document.createElement("div");
+      bar.className = "stbar";
+      bar.innerHTML = `<i style="width:${Math.round(pr*100)}%"></i>`;
+      li.appendChild(bar);
+    }
     ol.appendChild(li);
   }
 }
@@ -2198,6 +3286,7 @@ async function poll(){
     const busy = (s.state === "running" || s.state === "stopping");
     $("btnStart").disabled = busy;
     $("btnStop").disabled = !busy;
+    $("btnDownload").disabled = busy || downloading;
     if (s.logs.length !== lastLogLen){
       const box = $("log");
       const frag = document.createDocumentFragment();
@@ -2220,12 +3309,16 @@ async function poll(){
           h += `&nbsp;&nbsp;• <b>${p.title || p.project_dir}</b> — draft <code>${p.draft_name}</code><br>`;
         }
         h += `Phụ đề: <code>${s.result.parts[0].srt || "(khong co)"}</code> … mỗi phần 1 file subtitles.srt`;
+        if (s.result.parts[0].srt_en){
+          h += `<br>Phụ đề tiếng Anh: <code>${s.result.parts[0].srt_en}</code> … mỗi phần 1 file subtitles_en.srt`;
+        }
         if (Array.isArray(s.result.rst) && s.result.rst.length){
           h += `<br>Kịch bản đọc kèm thời gian: <code>${s.result.rst.join("</code>, <code>")}</code>`;
         }
         res.innerHTML = h;
       } else {
         res.innerHTML = `✔ Draft: <code>${s.result.output_dir}</code><br>Phụ đề: <code>${s.result.srt || "(khong co)"}</code>`
+          + (s.result.srt_en ? `<br>Phụ đề tiếng Anh: <code>${s.result.srt_en}</code>` : "")
           + (Array.isArray(s.result.rst) && s.result.rst.length
               ? `<br>Kịch bản đọc kèm thời gian: <code>${s.result.rst.join("</code>, <code>")}</code>` : "");
       }
@@ -2234,7 +3327,7 @@ async function poll(){
 }
 
 const PRESETS = {
-  gemini:   {base_url:"https://generativelanguage.googleapis.com/v1beta/openai", model:"gemini-2.5-flash"},
+  gemini:   {base_url:"https://generativelanguage.googleapis.com/v1beta/openai", model:"gemini-3.5-flash-lite"},
   ollama:   {base_url:"http://127.0.0.1:11434/v1", model:"llama3.1", key:""},
   deepseek: {base_url:"https://api.deepseek.com/v1", model:"deepseek-chat"},
   openai:   {base_url:"https://api.openai.com/v1", model:"gpt-4o-mini"}
@@ -2300,6 +3393,46 @@ document.querySelectorAll("input,textarea,select").forEach(el => {
   if (el){ el.addEventListener("input", scheduleResolve); el.addEventListener("change", scheduleResolve); }
 });
 
+// Tự chuyển sang Gemini ngay khi người dùng dán truyện (nếu chưa tự cấu hình nhà cung cấp khác)
+function maybeAutoGemini(){
+  try{
+    if ($("llm_enabled").checked) return;                 // đã bật -> tôn trọng lựa chọn
+    if ($("llm_base_url").value.trim() || $("llm_model").value.trim()) return;  // đã cấu hình -> không đổi
+    if (!$("story").value.trim()) return;                 // chưa có truyện
+    $("llm_base_url").value = PRESETS.gemini.base_url;
+    $("llm_model").value = PRESETS.gemini.model;
+    $("llm_enabled").checked = true;
+    saveNow();
+    $("llmDetect").innerHTML = '🤖 Đã tự chọn Gemini khi bạn dán truyện. Có API key thì bấm <b>▶ Bắt đầu</b> để tự tóm tắt; chưa có key thì bấm <b>📋 Copy prompt</b> để dán sang Gemini web.';
+  }catch(e){}
+}
+$("story").addEventListener("paste", () => setTimeout(maybeAutoGemini, 60));
+$("story").addEventListener("input", () => setTimeout(maybeAutoGemini, 500));
+
+// Hiện/ẩn ô nhập theo nguồn vẽ ảnh (API vs ComfyUI)
+function updateImageProvider(){
+  const p = $("image_provider").value;
+  const api = (p !== "comfyui");
+  const apiBox = $("imgApiBox"), comfyBox = $("imgComfyBox");
+  // Luôn hiện cả 2 nhóm, chỉ làm mờ nhóm không dùng để không bị "mất" ô API key
+  if (apiBox){ apiBox.style.display = ""; apiBox.style.opacity = api ? "1" : "0.45"; }
+  if (comfyBox){ comfyBox.style.display = ""; comfyBox.style.opacity = api ? "0.45" : "1"; }
+  const note = $("imgProviderNote");
+  if (note) note.innerHTML = api
+    ? "Nguồn đang chọn: <b>API</b> → nhập <b>API key vẽ ảnh</b> bên dưới (để trống = dùng chung key Gemini ở phần Soạn kịch bản)."
+    : "Nguồn đang chọn: <b>ComfyUI local</b> → KHÔNG cần API key; bỏ qua nhóm ô API (đang làm mờ). Muốn dùng API thì đổi ô Nguồn vẽ ảnh lại.";
+}
+$("image_provider").addEventListener("change", () => {
+  const p = $("image_provider").value;
+  const defaults = {gemini:"imagen-3.0-generate-002", "gemini-image":"gemini-2.5-flash-image", openai:"gpt-image-1"};
+  const m = $("image_model");
+  // đổi model mặc định theo nguồn, trừ khi người dùng đã gõ model riêng
+  if (m && (!m.value.trim() || /^(imagen-|gemini-.*image|gpt-image|dall-e)/.test(m.value.trim()))){
+    m.value = defaults[p] || m.value;
+  }
+  updateImageProvider(); saveNow();
+});
+
 async function detect(){
   try{
     const d = await (await fetch("/api/detect")).json();
@@ -2321,64 +3454,51 @@ async function detect(){
       if (!$("tts_enabled").checked){ $("tts_enabled").checked = true; saveNow(); }
     }
     if (d.comfyui){
-      $("imgDetect").innerHTML = '<span class="okline">🟢 Phát hiện ComfyUI tại cổng 8188 — đã tự bật, chỉ cần trỏ file workflow 1 lần.</span>';
-      if (!$("image_enabled").checked){ $("image_enabled").checked = true; saveNow(); }
+      $("imgDetect").innerHTML = '<span class="okline">🟢 Phát hiện ComfyUI tại cổng 8188 (nếu chọn nguồn ComfyUI — đã tự bật).</span>';
+      if (($("image_provider").value || "comfyui") === "comfyui" && !$("image_enabled").checked){ $("image_enabled").checked = true; saveNow(); }
     }
   }catch(e){}
 }
 
-$("btnPreview").onclick = async () => {
-  $("btnPreview").disabled = true;
-  $("result").innerHTML = '<div class="hint">Đang render MP4... (video càng dài càng lâu, xem log bên dưới)</div>';
-  try{
-    const r = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({})});
-    const j = await r.json();
-    if (j.ok && j.items && j.items.length > 1){
-      let h = '<div class="okline">✔ Đã render ' + j.items.length + ' MP4 (mỗi phần 1 video):</div>';
-      for (const it of j.items){ h += '• ' + (it.part || "") + ': ' + it.path + '<br>'; }
-      $("result").innerHTML = h;
-    } else if (j.ok && j.exists){
-      $("result").innerHTML = '<div class="okline">✔ Đã render: ' + (j.path || (j.items && j.items[0] && j.items[0].path)) + '</div>';
-    } else {
-      $("result").innerHTML = '<div style="color:#fca5a5">✖ ' + (j.msg || "render thất bại, xem log") + '</div>';
-    }
-  }catch(e){
-    $("result").innerHTML = '<div style="color:#fca5a5">✖ Lỗi: ' + e + '</div>';
-  }
-  $("btnPreview").disabled = false;
-};
 $("btnStart").onclick = start;
 $("btnStop").onclick = stop;
-$("btnSample").onclick = sample;
-$("btnResplit").onclick = async () => {
-  $("btnResplit").disabled = true;
-  $("result").innerHTML = '<div class="hint">Đang đo lại audio và chia lại các phần... (xem log bên dưới)</div>';
-  try{
-    const r = await fetch("/api/resplit", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({})});
-    const j = await r.json();
-    if (j.ok && j.parts && j.parts.length){
-      let h = '<div class="okline">✔ Đã chia lại thành ' + j.parts.length + ' phần:</div>';
-      for (const p of j.parts){ h += '• ' + p.dir + ': ' + p.scenes + ' cảnh — ' + p.actual_s + 's<br>'; }
-      $("result").innerHTML = h;
-    } else {
-      $("result").innerHTML = '<div style="color:#fca5a5">✖ ' + (j.msg || "chia lại thất bại, xem log") + '</div>';
-    }
-  }catch(e){
-    $("result").innerHTML = '<div style="color:#fca5a5">✖ Lỗi: ' + e + '</div>';
-  }
-  $("btnResplit").disabled = false;
-};
 $("btnPrompt").onclick = genPrompt;
 $("btnPaste").onclick = pasteBook;
-$("btnFill").onclick = async () => {
-  const r = await fetch("/api/fill", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({})});
-  const j = await r.json();
-  if (j.ok){
-    $("result").innerHTML = '<div class="okline">✔ Đã tạo media tạm: ' + j.audio + ' audio, ' + j.images + ' ảnh. Giờ bấm "▶ Bắt đầu".</div>';
-  } else {
-    $("result").innerHTML = '<div style="color:#fca5a5">✖ ' + (j.msg || "không tạo được media tạm") + '</div>';
+
+let downloading = false;
+async function downloadMp4(){
+  const b = $("btnDownload");
+  const old = b.textContent;
+  downloading = true;
+  b.disabled = true; b.textContent = "⏳ Đang xuất MP4...";
+  $("result").style.display = "block";
+  $("result").innerHTML = '<div class="hint">Đang dựng file MP4 (video càng dài càng lâu — xem log bên dưới)...</div>';
+  try{
+    const r = await fetch("/api/download", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({})});
+    const j = await r.json();
+    if (!j.ok){
+      $("result").innerHTML = '<div style="color:#fca5a5">✖ ' + (j.msg || "Không xuất được MP4") + '</div>';
+      return;
+    }
+    let h = '<div class="okline">✔ Đã xuất MP4:</div>';
+    for (const u of j.urls){
+      const a = document.createElement("a");
+      a.href = u.url; a.download = u.name;
+      document.body.appendChild(a); a.click(); a.remove();
+      h += '<div>• <a href="' + u.url + '" download="' + u.name + '" style="color:#7dd3fc;text-decoration:underline">' + u.name + '</a></div>';
+      if (u.file) h += '<div class="hint">File trên máy: ' + u.file + '</div>';
+      await new Promise(res => setTimeout(res, 900));
+    }
+    h += '<div class="hint">Nếu trình duyệt không tự tải, bấm vào tên file màu xanh ở trên (hoặc mở đường dẫn file trên máy).</div>';
+    $("result").innerHTML = h;
+  }catch(e){
+    $("result").innerHTML = '<div style="color:#fca5a5">✖ Lỗi tải về: ' + e + '</div>';
+  }finally{
+    downloading = false;
+    b.disabled = false; b.textContent = old;
   }
-};
+}
+$("btnDownload").onclick = downloadMp4;
 loadCfg().then(detect);
 setInterval(poll, 800);
 </script>

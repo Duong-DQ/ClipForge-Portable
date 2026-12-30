@@ -20,13 +20,13 @@
     "cps": 14.0
   },
   "zoom_start": 1.0,
-  "zoom_end": 1.1,
+  "zoom_end": 1.04,
   "replace": true,
   "llm": {
     "enabled": false,
-    "base_url": "",
+    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
     "api_key": "",
-    "model": "",
+    "model": "gemini-3.5-flash-lite",
     "scene_count": 0
   },
   "tts": {
@@ -39,8 +39,14 @@
   },
   "image": {
     "enabled": false,
+    "provider": "comfyui",
     "base_url": "http://127.0.0.1:8188",
     "workflow_file": "",
-    "seed": 0
+    "seed": 0,
+    "api_base": "https://generativelanguage.googleapis.com/v1beta",
+    "api_key": "",
+    "model": "imagen-3.0-generate-002",
+    "concurrency": 1,
+    "style": "2D cartoon illustration, thick black ink outlines, hand-drawn comic style, flat muted dark teal and brown palette, warm golden yellow highlight on the key object, simple crosshatch shading, subtle paper grain, single character standing full body in the centre, simple background, vertical 9:16 composition, no text, no watermark"
   }
 }

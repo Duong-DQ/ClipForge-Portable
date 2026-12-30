@@ -49,8 +49,10 @@ def main():
             print(f"     start={tr.get('start', 0) / 1e6:8.3f}s dur={tr.get('duration', 0) / 1e6:8.3f}s kf={kfs or '-'}")
 
     # Kiểm tra cấu trúc
-    if "video" not in tracks or "audio" not in tracks:
-        errors.append("thiếu track video hoặc audio")
+    if "video" not in tracks:
+        errors.append("thiếu track video")
+    if "audio" not in tracks:
+        warnings.append("không có track audio (chế độ KHÔNG tạo giọng đọc — SRT vẫn khớp video ảnh)")
     for tname in ("video", "audio"):
         for s in tracks.get(tname, {}).get("segments", []):
             mid = s.get("material_id")

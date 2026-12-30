@@ -17,19 +17,19 @@ BẮT ĐẦU TẠI ĐÂY (máy mới)
        python webui.py
    Trình duyệt tự mở http://127.0.0.1:8686
 
-6. Trong giao diện, sửa 3 đường dẫn cho đúng máy này:
-   - "Thư mục dự án"        -> thư mục CHA chứa các truyện, ví dụ D:\du-an-video
+6. API Gemini ĐÃ ĐƯỢC GÁN SẴN trong webui_config.json (ô "Soạn kịch bản bằng AI"
+   đã bật, model gemini-3.5-flash-lite) — không cần dán lại key.
+   Chỉ cần sửa khi muốn đổi thư mục lưu truyện:
+   - "Thư mục dự án"        -> thư mục CHA chứa các truyện (mặc định ~\StoryVideo_Projects
+                               tức C:\Users\<tên bạn>\StoryVideo_Projects)
    - "File mẫu giọng .wav"  -> file 5-10 giây giọng của bạn (cho GPT-SoVITS)
    - "File workflow (.json)"-> workflow dạng API của ComfyUI (để vẽ ảnh)
 
-7. Thử nhanh không cần AI, không cần CapCut:
-   bấm "Tạo dự án mẫu"  ->  "Tạo media tạm"  ->  "Bắt đầu"
-   ->  bấm "Render MP4 xem trước" để xem kết quả.
-
-8. Khi CapCut PC đã cài: mở CapCut một lần (tạo 1 draft bất kỳ) rồi đóng lại,
-   sau đó để trống ô "Thư mục xuất draft" — tool sẽ ghi thẳng vào thư mục
-   dự án của CapCut.
+7. Dán truyện vào ô "Văn bản truyện" -> bấm "Bắt đầu" -> bấm "Tải về MP4".
+   CapCut PC là TÙY CHỌN: nếu máy có cài, draft ghi thẳng vào thư mục CapCut;
+   nếu không cài, draft tự lưu trong <thư mục truyện>\draft\ — không cần làm gì thêm.
 
 Chi tiết đầy đủ: xem README.md (mục 0, 1.5, 1.6).
-Lưu ý: đừng copy file webui_config.json từ máy cũ — tool sẽ tự tạo cấu hình
-mới theo máy này (webui_config.example.json chỉ là mẫu tham khảo).
+Cài ComfyUI (vẽ tranh local, không cần API key): xem HUONG_DAN_CAI_COMFYUI.txt
+Lưu ý: file webui_config.json trong zip có API key Gemini của bạn — ĐỪNG đưa file
+zip cho người khác. Muốn bản không có key thì xoá api_key trong mục "llm".

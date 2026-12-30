@@ -43,27 +43,19 @@ python webui.py
 Trình duyệt tự mở `http://127.0.0.1:8686`:
 
 - **▶ Bắt đầu** — chạy dây chuyền; **■ Dừng** — ngắt ngay (dừng cả tiến trình con)
-- Nút **Tạo dự án mẫu** — tạo thư mục demo `<Thư mục dự án>\_ban_mau` (3 cảnh / 10.5s) để thử ngay
-  không cần AI/CapCut. Nút này **tự chuyển form sang chế độ bản mẫu**: ô Văn bản truyện + Tên truyện được
-  làm trống (văn bản đang nhập được lưu ra `_truyen_da_luu_<thời-gian>.txt`), chế độ chia part tắt → chạy ra
-  **đúng 1 draft** của dữ liệu mẫu, không bị chia theo truyện dài.
+- **⬇ Tải về MP4** — sau khi chạy xong: xuất video hoàn chỉnh bằng ffmpeg rồi tự động tải về máy
+  (0 phần = 1 file `.mp4`; nhiều phần = 1 file `.zip` chứa tất cả `.mp4`, mỗi phần 1 video).
+  File MP4 đã có và mới hơn dữ liệu thì dùng lại ngay, không render lại.
+  Giao diện chỉ còn 3 nút này; các chức năng phụ (tạo dự án mẫu, kiểm tra cấu hình, media tạm, chia lại phần)
+  vẫn dùng được qua dòng lệnh: `make_sample.py`, `check_draft.py`, `preview_video.py`, `resplit.py`.
 - Bật/tắt từng khâu trong phần cấu hình: LLM viết kịch bản, GPT-SoVITS (giọng đọc),
   ComfyUI (vẽ tranh). Khâu nào tắt/thếu dữ liệu thì tự bỏ qua; khâu *Đóng gói draft
   CapCut* luôn chạy nếu đủ `scenes.json` + audio + images.
 - Nhật ký chạy trực tiếp, có thanh tiến trình 4 khâu; cấu hình lưu vào `webui_config.json`.
-- Nút **🎨 Tạo media tạm** — sinh audio im lặng + ảnh tạm cho cảnh còn thiếu (thuần Python;
-  ảnh tạm có nền gradient + số cảnh + lời thoại nếu máy có Pillow, không có thì ảnh màu trơn).
-- Nút **🎬 Render MP4 xem trước** — xuất `preview.mp4` bằng ffmpeg (có zoom, khớp tiếng),
-  xem được ngay trên máy **không cài CapCut**.
-
-**Quy trình demo trên máy này (không cần AI, không cần CapCut):**
-
-1. Bấm **Tạo dự án mẫu** (hoặc dán truyện rồi bấm **Bắt đầu** để tự chia cảnh)
-2. Bấm **Tạo media tạm** (nếu chưa có audio/ảnh)
-3. Bấm **▶ Bắt đầu** → ra draft + `subtitles.srt`
-4. Bấm **🎬 Render MP4 xem trước** → mở `<project_dir>\preview.mp4` xem thành quả
-
-CLI tương đương: `python preview_video.py --project-dir <thư mục dự án> [--out preview.mp4]`
+- Nút **🎨 Tạo media tạm** / **🎬 Render MP4 xem trước** (cũ) nay chỉ còn dùng qua dòng lệnh —
+  web dùng chung gói **⬇ Tải về MP4**; nếu tắt khâu tạo giọng đọc/vẽ ảnh, tool sẽ tự sinh media tạm khi chạy.
+- **Quy trình:** dán truyện + chọn cấu hình ở 3 mục (*Soạn kịch bản* → *Tạo giọng đọc* → *Vẽ tranh*)
+  → bấm **▶ Bắt đầu** → xong bấm **⬇ Tải về MP4** để lấy video.
 
 **Không phải nhập lại mỗi lần:** mọi thay đổi trong form tự lưu ngay (`✔ Đã lưu cấu hình`).
 Khi mở trang, tool tự dò 3 service local ở cổng chuẩn — GPT-SoVITS (`:9880`) và
@@ -116,8 +108,15 @@ Bật **"Chia truyện thành nhiều PHẦN"** khi truyện dài hơn một vid
 | Ô | Ý nghĩa |
 |---|---|
 | Số phần | 0 = tự chia theo độ dài; >0 = muốn đúng số phần này **nếu khớp** thời lượng |
-| Thời lượng mỗi phần (giây) | Mục tiêu độ dài từng video, ví dụ 60 — **đây là ưu tiên số 1** |
+| Thời lượng mỗi phần (giây) | Mục tiêu độ dài video (giây) — **ưu tiên số 1, và dùng cả khi KHÔNG chia phần**: AI được yêu cầu viết kịch bản đủ dài (~giây × tốc độ đọc ký tự, ~giây ÷ 6 cảnh); nếu bản đầu ngắn hơn 85% mục tiêu, tool tự yêu cầu AI viết lại đầy đủ hơn (tối đa 2 lần). Đặt `0` = để AI tự quyết theo truyện |
 | Tốc độ đọc (ký tự/giây) | Ước lượng để tính ngân sách chữ: tiếng Việt ~13–15, tiếng Anh ~15–17 |
+
+**Chống lệch thời lượng:** sau khi AI viết kịch bản, tool ước tính độ dài = tổng ký tự `text` ÷ tốc độ đọc.
+- Ngắn hơn 85% mục tiêu → nhờ AI viết lại đủ số cảnh (tối đa 2 lần).
+- Dài hơn 115% mục tiêu → nhờ AI rút gọn (tối đa 2 lần); nếu AI vẫn viết dài, tool **chọn bớt cảnh**:
+  nhờ AI chọn các cảnh cần giữ (luôn giữ cảnh đầu + cảnh cuối, sự kiện chính), AI không chọn được thì
+  tự bỏ đều cảnh ở giữa. Log ghi `GIAM DO LAI (...): bo N canh -> ~Xs / muc tieu Ts`.
+- Nếu sau cùng vẫn lệch, log có dòng `CANH BAO: kich ban ~Xs, dai/ngan hon muc tieu Ts`.
 
 Nếu tổng nội dung không khớp (ví dụ truyện ~350s mà bạn đòi 2 phần × 60s = 120s), tool **ưu tiên thời lượng**:
 chia thành `350 / 60 ≈ 6–7 phần` và ghi rõ lý do vào log. Muốn đúng 2 video thì tăng thời lượng mỗi phần
@@ -228,7 +227,82 @@ ANH (prompt):
 - Bỏ tick ô "Mỗi văn bản truyện = 1 thư mục riêng" → quay lại kiểu cũ: mọi thứ nằm ngay trong "Thư mục dự án".
 - Để trống cả Tên truyện lẫn Văn bản truyện → dùng `scenes.json` có sẵn ngay trong "Thư mục dự án".
 
+### 0.6 Chế độ KHÔNG tạo giọng đọc (SRT khớp trực tiếp với video ảnh AI)
+
+Nếu bạn chỉ cần **ảnh AI + phụ đề SRT** (không lồng tiếng), cứ để **Tạo giọng đọc = tắt**.
+
+- Tool **không tạo file wav** (kể cả wav im lặng). `draft_builder.py` sẽ **ước tính độ dài mỗi cảnh theo
+  số ký tự** (`số chữ ÷ tốc độ đọc`, tối thiểu 2 giây) — chính vì vậy **mốc thời gian trong `subtitles.srt`
+  khớp đúng với độ dài từng ảnh trong video**, không phụ thuộc audio.
+- Muốn cảnh dài/ngắn đều nhau: dùng cờ `--scene-sec <giây>` (cố định mỗi cảnh) khi chạy `draft_builder.py`
+  hoặc `preview_video.py`; mặc định (`--scene-sec 0`) là ước tính theo chữ.
+- Tốc độ đọc ước lượng lấy từ ô **"Tốc độ đọc (ký tự/giây)"** trong phần chia phần (mặc định 14).
+- Draft sinh ra **chỉ có track video** (không có track audio). `check_draft.py` coi việc thiếu track audio
+  là cảnh báo (WARNING), không phải lỗi.
+- Nếu vẫn còn file wav trong `audio/`, tool **đo wav** và thêm track audio như cũ (tương thích ngược).
+
+### 0.7 Tự chuyển sang Gemini khi dán truyện
+
+Ngay khi bạn **dán văn bản truyện** vào ô "Văn bản truyện", tool tự chọn preset **Gemini**
+(chỉ khi bạn chưa tự cấu hình nhà cung cấp khác). Có 2 cách chạy tóm tắt:
+
+1. **Có API key** (aistudio.google.com/apikey, dùng chung với `subtitle-rewriter`): dán key vào ô
+   **API Key** rồi bấm **▶ Bắt đầu** — tool gọi Gemini API tóm tắt theo **"Prompt của bạn"** (`prompt_extra`).
+2. **Chưa có key**: bấm **📋 Copy prompt tóm tắt + mở Gemini** → dán prompt sang `gemini.google.com` →
+   dán JSON kết quả về ô **"Dán kết quả JSON của Gemini"** → bấm **💾 Lưu kịch bản đã dán**.
+
+### 0.8 Chạy 100% tự động (tóm tắt + vẽ ảnh + draft/SRT bằng 1 nút)
+
+Không cần ComfyUI, không cần GPU. Chỉ cần **1 API key Gemini**:
+
+1. Mở mục **Vẽ tranh (API tự động / ComfyUI)** → chọn **Google Imagen** (mặc định).
+2. Dán **API key** vào *API key vẽ ảnh* — hoặc để trống để **dùng chung key Gemini ở phần LLM**.
+3. Dán truyện + **"Prompt của bạn"** → bấm **▶ Bắt đầu**.
+
+Tool tự chạy trọn chuỗi: **Gemini tóm tắt (theo prompt) → Imagen vẽ từng ảnh theo `prompt` mỗi cảnh →
+`draft_builder` dựng video + `subtitles.srt` khớp đúng độ dài từng ảnh** (không tạo giọng đọc).
+
+- Có key → tool **tự bật** bước vẽ ảnh (không cần tick). Không có key → bước vẽ ảnh tự tắt (dùng ảnh tạm
+  nếu có) để pipeline vẫn chạy.
+- **Model** mặc định `imagen-3.0-generate-002`; nếu tài khoản có model mới hơn (vd `imagen-4.0-generate-001`)
+  thì sửa ô **Model vẽ ảnh**. Nguồn **Gemini image / nano banana** dùng model `gemini-2.5-flash-image`
+  (cũng key Gemini) — chọn ở ô *Nguồn vẽ ảnh*.
+- **Tiến độ & thời gian còn lại**: khi vẽ ảnh, thanh tiến độ hiện `%` và `~s còn lại` (ước tính từ tốc độ
+  thực tế), cập nhật sau mỗi ảnh.
+- Chọn **OpenAI** nếu muốn dùng `gpt-image-1`/DALL·E (điền API key + model tương ứng, API base `https://api.openai.com/v1`).
+- Ảnh lưu ở `<thu muc truyen>\part_XX\images\NN.png` (hoặc `images\NN.png` nếu không chia phần).
+- **Chống nghẽn**: ảnh đã có được **bỏ qua** (chạy lại chỉ vẽ ảnh thiếu), tự **retry + backoff** khi gặp
+  `429`/`5xx`/lỗi mạng. Ô **Số ảnh vẽ song song** mặc định `1` (tuần tự, an toàn); tăng `2–4` để nhanh hơn
+  nếu API key đủ hạn mức (RPM) — tăng quá cao dễ bị `429`.
+
+### 0.9 Học theo "Video mẫu": cách kể chuyện + style ảnh + chuyển động ảnh
+
+Mình đã phân tích video mẫu (`C:\Users\tien1_le\Desktop\StoryVideo_Projects\Video mẫu.mp4`: 5:12, 9:16, ~70 cảnh ngắn)
+và chỉnh 3 thứ trong tool cho giống cách làm đó:
+
+1. **Cách kể chuyện** (prompt LLM `SCRIPT_SYSTEM`, áp cho cả API và prompt copy sang Gemini web):
+   - Mỗi cảnh chỉ kể **1 hành động**; `text` 1–2 câu ngắn (~12–28 chữ, đọc 4–8 giây) — nhịp nhanh như mẫu.
+   - Cảnh 1 là **câu hỏi hook gây sốc** kèm con số/chi tiết bất ngờ.
+   - Mỗi cảnh có thêm trường **`headline`** (3–7 chữ, kiểu nhãn: "Ngày được thả tự do",
+     "Lấy trộm bộ đồ bạc") — hiện trong `kich_ban.rst` để bạn dùng làm tiêu đề cảnh nếu muốn chèn chữ.
+   - `prompt` ảnh chỉ mô tả **nhân vật + hành động + vật quan trọng**, không lặp phong cách (tool tự nối style).
+
+2. **Style ảnh** — ô mới **"Phong cách ảnh (style prompt tiếng Anh)"** trong mục *Vẽ tranh*:
+   tự nối vào **sau prompt mỗi cảnh** cho mọi nguồn (Imagen / Gemini image / ComfyUI / OpenAI).
+   Mặc định (giống video mẫu): `2D cartoon illustration, thick black ink outlines, hand-drawn comic style,
+   flat muted dark teal and brown palette, warm golden yellow highlight on the key object, crosshatch shading,
+   single character full body in the centre, vertical 9:16 composition, no text`.
+   Để trống = dùng nguyên prompt cảnh.
+
+3. **Chuyển động ảnh** — video mẫu gần như ảnh tĩnh, chỉ **zoom rất chậm (~1%/2 giây)** thay vì zoom mạnh:
+   mặc định `Zoom cuối` đổi từ **1.10 → 1.04** (giữ nguyên `Zoom đầu` 1.0). Cấu hình cũ trên máy đã cài vẫn
+   giữ giá trị đã lưu — sửa ô **Zoom cuối** thành `1.04` trong form nếu muốn giống mẫu.
+
+Lưu ý: `headline` chỉ có khi kịch bản được tạo bởi LLM (Gemini/API); chế độ tự chia câu không có.
+
 ### 1. Test nhanh (không cần TTS/vẽ ảnh/CapCut)
+
+
 
 ```bat
 python make_sample.py
@@ -251,6 +325,35 @@ Nhưng mỗi máy phải chỉnh lại 3 thứ (mở form web rồi sửa, tự 
 
 Không có model AI nào chạy thì phần tóm tắt **tự tắt** và tool chuyển sang chế độ "tự chia
 cảnh theo câu" — pipeline vẫn ra draft, chỉ là kịch bản không được viết lại.
+
+#### 1.5.1 Điền 3 đường dẫn cụ thể như thế nào
+
+Mở web → bấm **🧪 Kiểm tra cấu hình** để xem ngay cái nào sai (✔ đúng / ⚠ chạy được nhưng thiếu /
+✖ phải sửa trước khi chạy).
+
+| Ô trên form | Điền gì | Ví dụ |
+|---|---|---|
+| **Thư mục dự án** (thư mục CHA) | Thư mục gốc chứa mọi truyện; mỗi truyện tự sinh thư mục con trong đây | `D:\du-an-video` |
+| **Thư mục xuất draft** | Để **trống**: có CapCut PC thì ghi thẳng vào `%APPDATA%\CapCut\User Data\Projects\Comfy`; **máy không cài CapCut cũng không sao** — draft tự lưu vào `<thư mục truyện>\draft\` | `D:\du-an-video\_test_draft` |
+| **File mẫu giọng (.wav, ~10 giây)** | 1 file **.wav** trên máy đó, **5–10 giây**, chỉ có **1 người nói**, không nhạc/ồn | `D:\giong\mau-10s.wav` |
+| **Câu nói trong file mẫu** | Chép **đúng y nguyên** lời nói trong file wav đó (đúng dấu, đúng từ) | `Xin chào, đây là giọng đọc của tôi.` |
+| **Ngôn ngữ câu mẫu** | Ngôn ngữ của câu trên: `vi` / `zh` / `en` / `ja` / `ko` | `vi` |
+| **File workflow (API format)** | File `.json` xuất từ ComfyUI bằng **Save (API Format)**. **Không cần sửa tay** — tool tự gắn prompt/seed/tên file vào node `KSampler`, `SaveImage`, `CLIPTextEncode` | `D:\comfy\workflow_api.json` |
+| **Service GPT-SoVITS** | Server TTS trên máy đó, mặc định `http://127.0.0.1:9880` | `http://127.0.0.1:9880` |
+| **Service ComfyUI** | `http://127.0.0.1:8188` (cổng mặc định của ComfyUI) | `http://127.0.0.1:8188` |
+
+Cách lấy từng thứ:
+- **File giọng mẫu**: tự thu bằng điện thoại/mic (1 câu, 5–10s) → lưu `.wav` (hoặc `.mp3` rồi đổi
+  bằng ffmpeg: `ffmpeg -i mau.mp3 -ar 32000 -ac 1 mau-10s.wav`). File càng sạch, giọng clone càng giống.
+- **Workflow ComfyUI**: dựng workflow SDXL chạy được trong ComfyUI → menu **Workflow → Save (API Format)**
+  (nếu chưa thấy mục này: Settings → bật *Dev mode options*) → lưu ra `D:\comfy\workflow_api.json`.
+  Không cần đặt `{{PROMPT}}` gì cả; muốn chỉ định node khác thì mới dán tay placeholder.
+- **Kiểm tra đường dẫn đúng chưa**: dán thẳng đường dẫn vào ô Address bar của File Explorer, Enter —
+  mở được đúng file/thư mục là đúng. Đường dẫn tiếng Việt có dấu vẫn được, nhưng nên dùng thư mục
+  không dấu (`D:\du-an-video`) để tránh lỗi font của công cụ ngoài.
+
+Nếu chưa cài GPT-SoVITS/ComfyUI: cứ để **tắt** 2 khâu đó, dùng **Tạo media tạm** để chạy thử toàn
+pipeline (draft + MP4) trước, sau đó mới bật dần.
 
 ### 1.6 Tóm tắt bằng Gemini (chất lượng cao nhất hiện có)
 
@@ -295,8 +398,10 @@ Ollama `:11434` (chỉ dò trên máy đang chạy tool — service ở máy kh�
 python draft_builder.py --project-dir D:\truyen\bach-dang --draft-name "Bach Dang 938"
 ```
 
-Draft sẽ xuất thẳng vào thư mục dự án của CapCut (`%APPDATA%\CapCut\User Data\Projects\Comfy`
-hoặc `%APPDATA%\JianyingPro\...\Comfy` — tự động tìm). Chạy CapCut sẽ thấy draft mới.
+Draft sẽ xuất thẳng vào thư mục dự án của CapCut nếu máy có cài (`%APPDATA%\CapCut\User Data\Projects\Comfy`
+hoặc `%APPDATA%\JianyingPro\...\Comfy` — tự động tìm). **Máy không cài CapCut PC vẫn chạy bình thường:**
+tool tự lưu draft vào `<thư mục truyện>\draft\` (không báo lỗi); muốn đưa vào CapCut sau này thì chép thư mục đó
+vào `...\Projects\Comfy`.
 
 **Lưu ý:** đóng CapCut (hoặc ít nhất không mở draft đó) khi build, CapCut mới nhận draft.
 
@@ -312,11 +417,23 @@ Tùy chọn:
 | `--replace` | tắt | Ghi đè draft trùng tên |
 
 Tool luôn sinh thêm `subtitles.srt` trong thư mục project (timing khớp audio từng micro-giây).
+**Mỗi khối phụ đề = một câu trọn vẹn (15–35 từ), gộp theo dấu chấm/cảm/hỏi — không cắt theo số chữ.**
+Khối giữ mốc bắt đầu của khối đầu và mốc kết thúc của khối cuối (= hết cảnh); dấu ba chấm `...` không bị tách
+(vì đó là nhịp nghỉ giữa câu cho giọng đọc). Câu ngắn được gộp với câu kế tiếp nếu tổng ≤ 35 từ; chỉ câu quá dài
+(> 35 từ) mới bị cắt tại dấu phẩy / trước từ nối. Prompt AI cũng dặn dùng dấu phẩy cho nhịp lấy hơi, `...` trước
+chi tiết kịch tính, chỉ đặt dấu chấm khi thật sự hết ý.
+
+**Bản tiếng Anh song song — `subtitles_en.srt`:** khi AI bật (LLM có key), sau bước đóng gói draft tool
+tự dịch từng câu phụ đề sang tiếng Anh và ghi `subtitles_en.srt` cạnh `subtitles.srt` (cùng số thứ tự,
+cùng mốc thời gian nên import vào CapCut thay thế trực tiếp được). Mỗi phần `part_XX\` có bản riêng.
+- Tắt AI → bỏ qua (ghi log `[phu de] Bo qua ban tieng Anh ...`); kịch bản đã là tiếng Anh → không dịch.
+- Chỉ dịch lại khi `subtitles.srt` mới hơn `subtitles_en.srt` (có cache); muốn dịch lại thì xoá file cũ.
+- Bản dịch do AI viết theo từng cụm câu nên có thể hơi thoáng — mở file sửa tay trước khi import nếu cần.
 
 ## Các bước sau trong CapCut (hậu kỳ ~2 phút)
 
 1. Mở CapCut → bấm vào draft mới → **Preview** kiểm tra (hình + giọng + zoom).
-2. Phụ đề: **Text → Import SRT** → chọn `subtitles.srt` → chọn mẫu chữ.
+2. Phụ đề: **Text → Import SRT** → chọn `subtitles.srt` (bản tiếng Anh: `subtitles_en.srt`) → chọn mẫu chữ.
 3. Thêm nhạc nền (BGM) + hiệu ứng âm thanh (SFX).
 4. **Export**: 1080×1920, 30fps (hoặc 1080P portrait tùy menu).
 

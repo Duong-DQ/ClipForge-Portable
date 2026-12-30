@@ -1,0 +1,76 @@
+HƯỚNG DẪN CÀI COMFYUI + BẬT VẼ TRANH (MÁY RTX 3050 Ở NHÀ)
+=========================================================
+Mục tiêu: máy nhà tự vẽ tranh từng cảnh (SDXL) mà KHÔNG cần API key.
+Làm 1 lần, sau đó chỉ cần mở ComfyUI + bấm "Bắt đầu".
+
+BƯỚC 1. Tải ComfyUI
+- Vào https://github.com/comfyanonymous/ComfyUI/releases
+- Tải file "ComfyUI_windows_portable_nvidia.7z"
+  (bản portable: có sẵn Python + PyTorch CUDA, không cần cài thêm).
+- Giải nén ra ổ đĩa còn dung lượng, ví dụ D:\ComfyUI. Đường dẫn nên KHÔNG dấu.
+
+BƯỚC 2. Tải model vẽ tranh (checkpoint SDXL, file .safetensors ~6.5–7 GB)
+- Tải 1 file checkpoint SDXL bất kỳ, gợi ý:
+  * sd_xl_base_1.0.safetensors (bản chính thức của Stability AI, có trên HuggingFace)
+  * hoặc bản cartoon / anime / JuggernautXL (đẹp, hợp kiểu truyện kể).
+- Bỏ file vào thư mục:  D:\ComfyUI\ComfyUI\models\checkpoints\
+  (bản portable có hai lớp thư mục ComfyUI\ComfyUI\)
+
+BƯỚC 3. Chạy ComfyUI và kiểm tra
+- Nháy đúp:  D:\ComfyUI\run_nvidia_gpu.bat
+  (hiện ra 1 cửa sổ đen — KHÔNG đóng cửa sổ này khi đang làm video!)
+- Trình duyệt mở http://127.0.0.1:8188
+- Trong ComfyUI, bấm vào ô "Load Checkpoint" → chọn file model vừa bỏ vào.
+  Nếu không thấy model: kiểm tra lại thư mục checkpoints, rồi bấm nút "R" (refresh) trên web ComfyUI.
+
+BƯỚC 4. Dựng workflow tối thiểu (mẫu)
+  Load Checkpoint (SDXL)
+     ├─ CLIP Text Encode (positive)  ← câu tả cảnh (prompt tiếng Anh do tool tự điền)
+     ├─ CLIP Text Encode (negative)  ← có thể để "blurry, ugly, text, watermark"
+     ├─ Empty Latent Image            ← đặt 832 x 1216 (tỉ lệ dọc của SDXL)
+     ├─ KSampler                      ← steps 25–30, cfg 6–7, sampler euler / dpmpp_2m + normal
+     ├─ VAE Decode
+     └─ Save Image
+- Bấm "Queue Prompt" (hoặc "Run") 1 lần cho chắc chạy ra ảnh.
+- Nếu máy yếu VRAM (vd 4 GB): giảm Empty Latent Image xuống 768 x 1152, giảm steps 20–25.
+
+BƯỚC 5. Xuất workflow dạng API (file JSON)
+- Menu:  Workflow → Save (API Format)
+  (chưa thấy mục này: vào Settings → tick "Enable dev mode Options" rồi mở lại)
+- Lưu thành file, ví dụ:  D:\comfy\workflow_api.json
+- KHÔNG cần tự chèn {{PROMPT}} / {{SEED}} / {{PREFIX}}:
+  tool tự gắn prompt (tiếng Anh) vào node CLIP Text Encode positive,
+  seed vào node KSampler, tên file vào node Save Image.
+
+BƯỚC 6. Bật vẽ tranh trong giao diện web của tool
+- Nháy đúp:  MO_WEB_UI.bat  (hoặc mở PowerShell tại thư mục tool, chạy: python webui.py)
+- Vào mục "Vẽ tranh bằng AI" trong trang http://127.0.0.1:8686:
+    [x] Bật
+    Nguồn vẽ ảnh   : ComfyUI local (workflow SDXL)
+    API Base URL   : http://127.0.0.1:8188
+    File workflow  : D:\comfy\workflow_api.json
+    Seed gốc       : 0
+    (Ô "Phong cách ảnh": giữ mặc định, hoặc sửa theo ý muốn)
+- File cấu hình gửi kèm đã gán sẵn Gemini (cho phần tóm tắt truyện) và provider comfyui.
+  Các ô API key (đang làm mờ) bỏ qua — KHÔNG cần.
+
+BƯỚC 7. Chạy
+- Luôn mở ComfyUI trước (giữ cửa sổ đen), mở web tool, dán truyện, bấm "Bắt đầu".
+- Tool gọi ComfyUI cho từng cảnh → lưu vào <thư mục truyện>\images\01.png, 02.png…
+- Tốc độ tham khảo: RTX 3050 + SDXL 832x1216, 25 steps: khoảng 20–60 giây / ảnh.
+  26 cảnh → khoảng 10–25 phút.
+- Xong: bấm "⬇ Tải về MP4".
+
+LỖI THƯỜNG GẶP
+- "Chưa chọn file workflow ComfyUI" → chưa điền File workflow hoặc đường dẫn sai.
+- Lỗi 404 / không kết nối 127.0.0.1:8188 → ComfyUI chưa chạy hoặc cổng khác → chạy đúng file run_nvidia_gpu.bat.
+- Ảnh ra tối / không có tranh → kiểm tra model; thử Queue Prompt trong ComfyUI xem ra ảnh không.
+- Workflow lạ (không có placeholder) → tool tự gắn prompt/seed/prefix vào node KSampler/CLIPTextEncode/SaveImage;
+  vẫn lỗi sẽ báo rõ trong log.
+- Thiếu CUDA / hết bộ nhớ (out of memory) → dùng bản portable NVIDIA (không dùng bản CPU), giảm kích thước latent,
+  giảm steps, đóng ứng dụng khác.
+- Lỗi 429 / hết hạn mức → đây là lỗi Google Gemini ở phần tóm tắt truyện, không liên quan ComfyUI.
+  Tool tự chia cảnh tạm; bấm "Bắt đầu" lại sau vài phút.
+
+Muốn dùng lại API Gemini tạo ảnh: chọn Nguồn vẽ ảnh = Gemini image / Google Imagen, cần key có hạn mức (billing).
+Nếu không có, giữ nguyên ComfyUI local.

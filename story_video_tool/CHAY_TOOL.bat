@@ -29,16 +29,18 @@ if not defined CHON (
     echo    2. Tao du an MAU de test  (khong can CapCut)
     echo    3. Dong goi DRAFT CapCut  (du an that)
     echo    4. Kiem tra cau truc Draft
+    echo    5. MO WEB UI - chay TU DONG (Gemini - ve anh - draft/SRT)
     echo    0. Thoat
     echo ==================================================
     set "chon="
-    set /p "chon=  Chon [0-4] roi Enter: "
+    set /p "chon=  Chon [0-5] roi Enter: "
     set "CHON=%chon%"
 )
 if "%CHON%"=="1" goto CAIDAT
 if "%CHON%"=="2" goto MAU
 if "%CHON%"=="3" goto DUNGDRAFT
 if "%CHON%"=="4" goto KIEMTRA
+if "%CHON%"=="5" goto WEBUI
 if "%CHON%"=="0" exit /b 0
 set "CHON="
 goto menu
@@ -112,6 +114,19 @@ if not defined DDIR set /p "DDIR=  Keo tha thu muc draft vao day roi Enter: "
 if not defined DDIR exit /b
 set "DDIR=%DDIR:"=%"
 %PY% check_draft.py "%DDIR%"
+if defined ONESHOT exit /b
+echo.
+pause
+set "CHON="
+goto menu
+
+:WEBUI
+cls
+echo --- MO WEB UI (che do TU DONG: Gemini tom tat - ve anh - draft/SRT) ---
+echo (Trang web se mo tu dong. GIU CUA SO nay mo de tool van chay;
+echo  muon tat thi nhan Ctrl+C hoac dong cua so.)
+echo.
+%PY% webui.py
 if defined ONESHOT exit /b
 echo.
 pause

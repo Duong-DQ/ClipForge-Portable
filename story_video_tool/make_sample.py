@@ -77,8 +77,8 @@ def main():
             d = out / name
             if d.is_dir():
                 shutil.rmtree(d)
-        for name in ("scenes.json", "subtitles.srt", "preview.mp4", "lang.json", "kich_ban.rst",
-                     "parts.json", "story_hash.txt"):
+        for name in ("scenes.json", "subtitles.srt", "subtitles_en.srt", "preview.mp4", "lang.json",
+                     "kich_ban.rst", "parts.json", "story_hash.txt"):
             f = out / name
             if f.is_file():
                 f.unlink()

@@ -4,6 +4,7 @@
 
 # Local config (may contain LLM API keys)
 video-serializer/config.json
+story_video_tool/webui_config.json
 
 # Flask-SQLAlchemy runtime data
 subtitle-rewriter/instance/
