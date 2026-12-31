@@ -36,7 +36,7 @@ except Exception:
     pass
 
 HERE = Path(__file__).resolve().parent
-BUILD = "2026-12-30 19:00"
+BUILD = "2026-12-31 11:00"
 CONFIG_PATH = HERE / "webui_config.json"
 STEP_NAMES = ["script", "tts", "images", "draft"]
 STEP_LABELS = {
@@ -95,6 +95,8 @@ DEFAULT_CONFIG = {
         "api_key": "",
         "model": "imagen-3.0-generate-002",
         "concurrency": 1,
+        "comfyui_dir": "",
+        "auto_setup": True,
         "style": (
             "2D cartoon illustration, thick black ink outlines, hand-drawn comic style, "
             "flat muted dark teal and brown palette, warm golden yellow highlight on the key object, "
@@ -1844,21 +1846,8 @@ def stage_images(cfg: dict, pdir: Path) -> None:
             err = e
         if err is not None:
             log(f"[ve tranh] LOI API ve anh: {err}")
-            n_ph = 0
-            w_img = int(cfg.get("width", 1080))
-            h_img = int(cfg.get("height", 1920))
-            for idx, sc in missing:
-                fp = idir / f"{idx:02d}.png"
-                if not fp.is_file():
-                    try:
-                        write_placeholder_png(fp, w_img, h_img, idx, total, sc.get("text", ""))
-                    except Exception:
-                        write_solid_png(fp, w_img, h_img, (40, 60, 90))
-                    n_ph += 1
-            log(f"[ve tranh] -> dung {n_ph} anh TAM cho canh con thieu de van ra duoc draft "
-                "(sua API key/model/quota hoac chuyen sang ComfyUI local roi chay lai).")
-            set_stage("images", "done", f"API loi -> {n_ph} anh tam", progress=1)
-            return
+            raise RuntimeError(f"Ve tranh bang API loi: {err} "
+                               "— sua API key/model/quota, hoac chuyen Nguon ve anh sang ComfyUI local roi bam Bat dau lai.")
         set_stage("images", "done", f"{total} anh (API {provider})", progress=1)
         log(f"[ve tranh] OK: {total} anh da tao bang API {provider}.")
         return
@@ -1898,7 +1887,13 @@ def stage_images(cfg: dict, pdir: Path) -> None:
             "PREFIX": f"scene_{idx:02d}",
         })
         client_id = uuid.uuid4().hex
-        resp = http_json(base + "/prompt", {"prompt": wf, "client_id": client_id}, timeout=60)
+        try:
+            resp = http_json(base + "/prompt", {"prompt": wf, "client_id": client_id}, timeout=60)
+        except URLError as e:
+            raise RuntimeError(
+                f"Khong ket noi duoc ComfyUI tai {base} ({getattr(e, 'reason', e)}) — "
+                "mo ComfyUI (chay run_nvidia_gpu.bat) truoc khi bam Bat dau."
+            ) from None
         pid = resp.get("prompt_id")
         if not pid:
             raise RuntimeError("ComfyUI khong tra ve prompt_id.")
@@ -2359,6 +2354,104 @@ def fill_missing_media_all(cfg: dict, root: Path, do_audio: bool = True, do_imag
     return na, ni
 
 
+def comfyui_find_root(cfg: dict):
+    """Tim thu muc ComfyUI (co run_nvidia_gpu.bat) tren may."""
+    cands = []
+    d = str((cfg.get("image") or {}).get("comfyui_dir") or "").strip()
+    if d:
+        cands.append(Path(d).expanduser())
+    home = Path.home()
+    for p in (Path("D:/ComfyUI"), Path("C:/ComfyUI"), Path("E:/ComfyUI"), Path("F:/ComfyUI"),
+              home / "ComfyUI", home / "Desktop" / "ComfyUI", HERE.parent / "ComfyUI"):
+        cands.append(p)
+    for drv in ("C:", "D:", "E:", "F:"):
+        try:
+            for sub in Path(drv + "/").iterdir():
+                if sub.is_dir() and "comfy" in sub.name.lower():
+                    cands.append(sub)
+        except Exception:
+            pass
+    seen = set()
+    for c in cands:
+        try:
+            key = str(c.resolve()).lower()
+        except Exception:
+            key = str(c).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        for bat in (c / "run_nvidia_gpu.bat", c / "ComfyUI" / "run_nvidia_gpu.bat"):
+            if bat.is_file():
+                return c
+    return None
+
+
+def ensure_comfyui(cfg: dict, wait_s: int = 180) -> bool:
+    """Neu ComfyUI chua chay -> tu mo run_nvidia_gpu.bat roi cho den khi cong 8188 tra loi."""
+    base = (str((cfg.get("image") or {}).get("base_url") or "http://127.0.0.1:8188")).strip().rstrip("/")
+    if probe(base, 1.0):
+        return True
+    root = comfyui_find_root(cfg)
+    if not root:
+        return False
+    bat = root / "run_nvidia_gpu.bat"
+    if not bat.is_file():
+        bat = root / "ComfyUI" / "run_nvidia_gpu.bat"
+    log(f"[comfyui] ComfyUI chua chay -> tu mo: {bat}")
+    try:
+        subprocess.Popen(["cmd", "/c", "start", "", str(bat)], cwd=str(bat.parent))
+    except Exception as e:
+        log(f"[comfyui] Khong mo duoc ComfyUI: {e}")
+        return False
+    for i in range(max(1, wait_s // 2)):
+        time.sleep(2)
+        if probe(base, 1.0):
+            log(f"[comfyui] ComfyUI da san sang ({base}).")
+            return True
+        if i and i % 15 == 0:
+            log(f"[comfyui] dang cho ComfyUI khoi dong ... (~{i * 2}s)")
+    return probe(base, 1.0)
+
+
+def comfyui_try_setup(cfg: dict) -> tuple:
+    """Tu tao workflow API toi thieu (SDXL) tu model co san trong ComfyUI. Tra (duong_dan_json, loi)."""
+    img = cfg.get("image") or {}
+    base = (str(img.get("base_url") or "http://127.0.0.1:8188")).strip().rstrip("/")
+    try:
+        with urlopen(base + "/object_info/CheckpointLoaderSimple", timeout=15) as r:
+            info = json.loads(r.read().decode("utf-8"))
+        req = (((info.get("CheckpointLoaderSimple") or {}).get("input") or {}).get("required") or {})
+        names = ((req.get("ckpt_name") or [None])[0]) or []
+    except Exception as e:  # noqa: BLE001
+        return "", f"khong doc duoc danh sach model ComfyUI ({e})"
+    if not names:
+        return "", "ComfyUI chua co model nao trong models/checkpoints"
+
+    def score(n):
+        lo = str(n).lower()
+        return (0 if ("xl" in lo or "juggernaut" in lo) else 1,
+                0 if lo.endswith(".safetensors") else 1, lo)
+
+    ckpt = sorted(names, key=score)[0]
+    wf = {
+        "3": {"class_type": "KSampler", "inputs": {
+            "seed": "{{SEED}}", "steps": 28, "cfg": 6.5, "sampler_name": "dpmpp_2m",
+            "scheduler": "karras", "denoise": 1, "model": ["4", 0], "positive": ["6", 0],
+            "negative": ["7", 0], "latent_image": ["5", 0]}},
+        "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
+        "5": {"class_type": "EmptyLatentImage", "inputs": {"width": 832, "height": 1216, "batch_size": 1}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{PROMPT}}", "clip": ["4", 1]}},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {
+            "text": "blurry, ugly, deformed, extra limbs, text, watermark, low quality", "clip": ["4", 1]}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "{{PREFIX}}", "images": ["8", 0]}},
+    }
+    outp = HERE / "workflow_api.json"
+    outp.write_text(json.dumps(wf, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"[comfyui] Da tu tao workflow API (model {ckpt}) -> {outp}")
+    return str(outp), ""
+
+
 def prepare_cfg(cfg: dict) -> dict:
     """Chot chan o phia server: tu tat cac buoc AI chua cau hinh duoc."""
     parts = cfg.get("parts")
@@ -2383,6 +2476,7 @@ def prepare_cfg(cfg: dict) -> dict:
             log("[he thong] Khong thay model AI local/mang LAN tai " + base + " -> tu tat AI, dung che do tu chia canh.")
             if (cfg.get("story") or "").strip() and cfg.get("auto_split", True):
                 log("[he thong] Se tu chia canh theo cau (chat luong prompt thap hon khi dung AI).")
+    problems = []
     img = cfg.get("image")
     if isinstance(img, dict):
         provider = str(img.get("provider") or "comfyui").strip().lower()
@@ -2390,23 +2484,61 @@ def prepare_cfg(cfg: dict) -> dict:
             key = (img.get("api_key") or "").strip() or str((cfg.get("llm") or {}).get("api_key") or "").strip()
             if not key:
                 if img.get("enabled"):
-                    log("[he thong] Chua co API key ve anh -> tat buoc ve tranh (dien API key o phan 'Ve tranh bang AI').")
+                    problems.append(
+                        "Da bat 'Ve tranh bang AI' (nguon API " + provider + ") nhung chua co API key. "
+                        "Dien 'API key ve anh' hoac doi Nguon ve anh sang 'ComfyUI local'.")
                 img["enabled"] = False
             else:
                 if not img.get("enabled"):
                     img["enabled"] = True
                     log(f"[he thong] Co API key ve anh -> tu bat ve tranh bang API {provider} (khong can ComfyUI/GPU).")
-        elif img.get("enabled"):
+        elif provider == "comfyui":
+            base = (str(img.get("base_url") or "http://127.0.0.1:8188")).strip().rstrip("/")
             wf = (img.get("workflow_file") or "").strip()
-            if not wf or not Path(wf).is_file():
-                img["enabled"] = False
-                log("[he thong] Chua chon file workflow ComfyUI -> tat buoc ve tranh.")
+            wf_ok = bool(wf) and Path(wf).expanduser().is_file()
+            # Tu dong: chua co workflow / ComfyUI chua chay / chua tick Bat -> tu mo ComfyUI + tu tao workflow
+            if img.get("auto_setup", True) and ((not wf_ok) or (not probe(base, 0.8)) or (not img.get("enabled"))):
+                if ensure_comfyui(cfg):
+                    if not wf_ok:
+                        new_wf, why = comfyui_try_setup(cfg)
+                        if new_wf:
+                            img["workflow_file"] = new_wf
+                            wf, wf_ok = new_wf, True
+                        else:
+                            log(f"[comfyui] Khong tu tao duoc workflow: {why}")
+                    if wf_ok:
+                        img["enabled"] = True
+                        log("[he thong] Da tu dong cau hinh ve tranh ComfyUI (workflow + Bat).")
+            if img.get("enabled"):
+                if not wf:
+                    problems.append(
+                        "Da bat 'Ve tranh bang AI' (ComfyUI local) nhung o 'File workflow' dang trong. "
+                        "Chon file .json xuat tu ComfyUI bang Save (API Format), hoac bo tick 'Bat' neu muon dung anh tam.")
+                elif not Path(wf).expanduser().is_file():
+                    problems.append(
+                        "Da bat 'Ve tranh bang AI' nhung KHONG TIM THAY file workflow: " + wf +
+                        " . Kiem tra lai duong dan (may moi thuong khac o dia), hoac bo tick 'Bat' neu muon dung anh tam.")
+                elif base and not probe(base, 1.0):
+                    problems.append(
+                        "Khong ket noi duoc ComfyUI tai " + base +
+                        ". Hay mo ComfyUI truoc (chay run_nvidia_gpu.bat) roi bam Bat dau lai.")
+        if not img.get("enabled") and not problems:
+            log("[he thong] Buoc VE TRANH dang TAT -> se dung ANH TAM (khong phai tranh AI). "
+                "Muon ve that: chon Nguon ve anh + tick 'Bat'.")
     tts = cfg.get("tts")
     if isinstance(tts, dict) and tts.get("enabled"):
         ra = (tts.get("ref_audio") or "").strip()
-        if not ra or not Path(ra).is_file():
-            tts["enabled"] = False
-            log("[he thong] Chua chon file giong mau GPT-SoVITS -> tat buoc tao giong doc.")
+        if not ra or not Path(ra).expanduser().is_file():
+            problems.append(
+                "Da bat 'Tao giong doc' (GPT-SoVITS) nhung file giong mau khong ton tai: " + (ra or "(trong)") +
+                ". Chon lai file .wav 5-10s trong muc 'Tao giong doc', hoac bo tick 'Bat'.")
+        else:
+            base = (tts.get("base_url") or "").strip()
+            if base and not probe(base, 1.0):
+                problems.append(
+                    "Khong ket noi duoc GPT-SoVITS tai " + base +
+                    ". Hay chay api_v2.py (cong 9880) truoc, hoac bo tick 'Bat'.")
+    cfg["_problems"] = problems
     return cfg
 
 
@@ -2526,10 +2658,26 @@ def start_job(cfg: dict) -> tuple[bool, str]:
         STATE["started_at"] = time.time()
         STATE["finished_at"] = None
     cfg = prepare_cfg(cfg)
+    problems = cfg.pop("_problems", None) or []
     try:
         save_config(cfg)
     except Exception:
         pass
+    if problems:
+        with LOCK:
+            STATE["state"] = "error"
+            STATE["finished_at"] = time.time()
+            for p in problems:
+                STATE["logs"].append("[LOI] " + p)
+            for k in STEP_NAMES:
+                STATE["stages"][k]["status"] = "pending"
+            if any("ComfyUI" in p or "workflow" in p or "ve tranh" in p or "API key" in p for p in problems):
+                STATE["stages"]["images"]["status"] = "error"
+                STATE["stages"]["images"]["note"] = "chua cau hinh duoc"
+            if any("giong doc" in p or "GPT-SoVITS" in p for p in problems):
+                STATE["stages"]["tts"]["status"] = "error"
+                STATE["stages"]["tts"]["note"] = "chua cau hinh duoc"
+        return False, "Khong the bat dau:\n- " + "\n- ".join(problems)
     threading.Thread(target=job_worker, args=(cfg,), daemon=True).start()
     return True, "ok"
 
@@ -3068,6 +3216,11 @@ PAGE = r"""<!doctype html>
           <div class="hint">Xuất từ ComfyUI bằng <b>Save (API Format)</b> — không cần sửa tay: tool tự gắn prompt/seed/tên file
             vào node <code>KSampler</code>, <code>SaveImage</code>, <code>CLIPTextEncode</code>. Nếu muốn chỉ định chỗ khác thì
             dán tay <code>{{PROMPT}}</code>, <code>{{SEED}}</code>, <code>{{PREFIX}}</code> vào ô tương ứng.</div>
+          <label>Thư mục ComfyUI (để trống = tự dò ổ C/D/E, Desktop…)</label>
+          <input type="text" id="image_comfyui_dir" placeholder="D:\\ComfyUI">
+          <div class="hint">Tự động: khi bấm Bắt đầu, nếu ComfyUI chưa chạy mà tìm thấy <code>run_nvidia_gpu.bat</code> trong thư mục này
+            thì tool tự mở; nếu chưa có workflow thì tool tự tạo workflow API từ model đang có trong <code>models\\checkpoints</code>
+            và tự bật vẽ tranh.</div>
           <label>Seed gốc (0 = giữ nguyên trong workflow)</label><input type="number" id="image_seed" value="0">
         </div>
         <label style="margin-top:12px">Phong cách ảnh (style prompt tiếng Anh — tự nối vào sau prompt mỗi cảnh)</label>
@@ -3098,7 +3251,7 @@ PAGE = r"""<!doctype html>
 </main>
 <script>
 const IDS = ["project_dir","story","draft_name","output_dir","width","height","fps","zoom_start","zoom_end","replace"];
-const CLIENT_BUILD = "2026-12-30 19:00";
+const CLIENT_BUILD = "2026-12-31 11:00";
 let staleWarned = false;
 const LLM = {enabled:"llm_enabled", base_url:"llm_base_url", api_key:"llm_api_key", model:"llm_model", scene_count:"llm_scene_count"};
 const TTS = {enabled:"tts_enabled", base_url:"tts_base_url", ref_audio:"tts_ref_audio", prompt_text:"tts_prompt_text", text_lang:"tts_text_lang", prompt_lang:"tts_prompt_lang"};
@@ -3159,6 +3312,7 @@ function fillForm(cfg){
   $("image_model").value = cfg.image.model || "";
   $("image_api_base").value = cfg.image.api_base || "";
   $("image_concurrency").value = cfg.image.concurrency || 1;
+  $("image_comfyui_dir").value = cfg.image.comfyui_dir || "";
   $("image_style").value = cfg.image.style || "";
   updateImageProvider();
   $("projHint").textContent = cfg.project_dir || "";
@@ -3217,6 +3371,7 @@ function collect(){
                workflow_file:$("image_workflow_file").value.trim(), seed:+$("image_seed").value || 0,
                api_key:$("image_api_key").value, model:$("image_model").value.trim(),
                api_base:$("image_api_base").value.trim(), concurrency:+$("image_concurrency").value || 1,
+               comfyui_dir:$("image_comfyui_dir").value.trim(),
                style:$("image_style").value.trim()};
   return cfg;
 }

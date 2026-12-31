@@ -1,76 +1,146 @@
-HƯỚNG DẪN CÀI COMFYUI + BẬT VẼ TRANH (MÁY RTX 3050 Ở NHÀ)
-=========================================================
+HƯỚNG DẪN CÀI COMFYUI + BẬT VẼ TRANH TỰ ĐỘNG (MÁY RTX 3050 6GB Ở NHÀ)
+=========================================================================
 Mục tiêu: máy nhà tự vẽ tranh từng cảnh (SDXL) mà KHÔNG cần API key.
-Làm 1 lần, sau đó chỉ cần mở ComfyUI + bấm "Bắt đầu".
+Làm 1 lần, sau đó chỉ cần mở web tool → bấm "Bắt đầu".
 
-BƯỚC 1. Tải ComfyUI
+*** TỰ ĐỘNG (bản 2026-12-31 11:00): sau khi cài xong ComfyUI + model SDXL,
+    bạn KHÔNG cần dựng workflow, KHÔNG cần Save (API Format), KHÔNG cần tick
+    Bật hay điền File workflow nữa. Chỉ cần:
+      - ComfyUI đã cài ở D:\ComfyUI (hoặc C:\ComfyUI / E:\ComfyUI / Desktop)
+        và có file model trong models\checkpoints
+      - Trong web tool: mục "Vẽ tranh bằng AI" chọn Nguồn = ComfyUI local
+        (ô "Thư mục ComfyUI" để trống = tự dò, hoặc điền D:\ComfyUI)
+      - Bấm "Bắt đầu": tool tự mở ComfyUI (nếu chưa chạy), tự tạo file
+        workflow_api.json từ model có sẵn, tự bật vẽ tranh rồi vẽ từng cảnh.
+    Các bước 3–6 dưới đây chỉ dành cho bạn muốn tự làm tay / chỉnh workflow. ***
+
+=========================================================================
+PHẦN A. CÀI ĐẶT (làm 1 lần)
+=========================================================================
+
+BƯỚC 1. Tải ComfyUI bản portable
 - Vào https://github.com/comfyanonymous/ComfyUI/releases
-- Tải file "ComfyUI_windows_portable_nvidia.7z"
-  (bản portable: có sẵn Python + PyTorch CUDA, không cần cài thêm).
-- Giải nén ra ổ đĩa còn dung lượng, ví dụ D:\ComfyUI. Đường dẫn nên KHÔNG dấu.
+- Tìm bản mới nhất, tải file:  ComfyUI_windows_portable_nvidia.7z
+  (bản portable: có sẵn Python + PyTorch CUDA, không cần cài thêm gì).
+  Lưu ý: nếu sau này lên card đời mới (RTX 5050/5060 - kiến trúc Blackwell)
+  thì PHẢI dùng bản release mới nhất (2025 trở lên).
+- Giải nén bằng 7-Zip (nếu chưa có 7-Zip: tải tại https://www.7-zip.org)
+  ra ổ đĩa còn ~15 GB trống, ví dụ:  D:\ComfyUI
+  * Đường dẫn KHÔNG dấu, KHÔNG khoảng trắng (đừng để ở Desktop/OneDrive).
+  * Giải nén xong sẽ có CẤU TRÚC (chú ý HAI lớp ComfyUI):
+        D:\ComfyUI\run_nvidia_gpu.bat
+        D:\ComfyUI\python_embeded\
+        D:\ComfyUI\ComfyUI\models\checkpoints\
+        D:\ComfyUI\ComfyUI\models\loras\
+        ...
 
-BƯỚC 2. Tải model vẽ tranh (checkpoint SDXL, file .safetensors ~6.5–7 GB)
-- Tải 1 file checkpoint SDXL bất kỳ, gợi ý:
-  * sd_xl_base_1.0.safetensors (bản chính thức của Stability AI, có trên HuggingFace)
-  * hoặc bản cartoon / anime / JuggernautXL (đẹp, hợp kiểu truyện kể).
-- Bỏ file vào thư mục:  D:\ComfyUI\ComfyUI\models\checkpoints\
-  (bản portable có hai lớp thư mục ComfyUI\ComfyUI\)
+BƯỚC 2. Tải file model vẽ tranh (checkpoint SDXL, .safetensors ~6.5–7 GB)
+- Đây là "bộ não" AI vẽ tranh: 1 file duy nhất đuôi .safetensors, nặng
+  khoảng 6.5–7 GB. KHÔNG cần giải nén, KHÔNG cài đặt — chỉ copy vào thư mục.
+- Chọn 1 trong các nguồn:
+  * SDXL gốc của Stability AI (dễ nhất):
+      https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0
+      → tab "Files" → tải file  sd_xl_base_1.0.safetensors  (~6.94 GB)
+      (trang bắt đăng nhập HuggingFace miễn phí + bấm đồng ý license).
+  * Juggernaut XL (ảnh đẹp hơn, hợp truyện kể; hoặc bản Lightning nhanh):
+      https://civitai.com → tìm "Juggernaut XL" → tải bản .safetensors mới nhất.
+  * Nếu muốn nhanh hơn trên 6GB VRAM: Juggernaut XL Lightning hoặc
+      SDXL-Lightning (model 4–8 steps, vẽ nhanh gấp 3–4 lần).
+- Mẹo tải: dùng IDM / Free Download Manager / trình duyệt (có resume) vì file
+  ~7 GB dễ đứt. Tải xong kiểm tra dung lượng file đúng khoảng 6.5–7 GB;
+  file nhỏ hơn nhiều = tải lỗi → tải lại.
+- CHÉP file .safetensors vào đúng thư mục (hai lớp ComfyUI):
+        D:\ComfyUI\ComfyUI\models\checkpoints\
+- 3 LỖI HAY GẶP ở bước này:
+  x Bỏ nhầm vào D:\ComfyUI\models\checkpoints (thiếu lớp ComfyUI thứ hai)
+    → ComfyUI không thấy model.
+  x Đặt tên bị 2 đuôi: sd_xl_base_1.0.safetensors.safetensors (Windows ẩn
+    đuôi file) → không nhận. Sửa lại tên chỉ giữ 1 đuôi .safetensors.
+  x File còn dang dở (.part / .crdownload / .zip) → xoá, tải/chép lại.
 
-BƯỚC 3. Chạy ComfyUI và kiểm tra
+BƯỚC 3. Chạy thử ComfyUI 1 lần cho chắc (có thể bỏ qua vì tool tự mở)
 - Nháy đúp:  D:\ComfyUI\run_nvidia_gpu.bat
   (hiện ra 1 cửa sổ đen — KHÔNG đóng cửa sổ này khi đang làm video!)
-- Trình duyệt mở http://127.0.0.1:8188
-- Trong ComfyUI, bấm vào ô "Load Checkpoint" → chọn file model vừa bỏ vào.
-  Nếu không thấy model: kiểm tra lại thư mục checkpoints, rồi bấm nút "R" (refresh) trên web ComfyUI.
+- Trình duyệt mở:  http://127.0.0.1:8188
+- Trong ComfyUI, bấm vào ô "Load Checkpoint" → thấy tên file model vừa chép.
+  Nếu không thấy: kiểm tra lại thư mục checkpoints ở BƯỚC 2, rồi bấm nút
+  "R" (refresh) trên web ComfyUI, hoặc tắt cửa sổ đen chạy lại bat.
+- Thử vẽ 1 ảnh: bấm "Queue Prompt" / "Run" thấy ra ảnh là yên tâm.
 
-BƯỚC 4. Dựng workflow tối thiểu (mẫu)
+BƯỚC 4. Mở web tool và chạy (tự động hoàn toàn)
+- Nháy đúp:  MO_WEB_UI.bat  (hoặc mở PowerShell tại thư mục tool, chạy:
+  python webui.py). Trang web: http://127.0.0.1:8686
+- Vào mục "Vẽ tranh bằng AI":
+      Nguồn vẽ ảnh    : ComfyUI local (workflow SDXL)
+      Thư mục ComfyUI : để trống (tự dò D:\ComfyUI / C:\ComfyUI / E:\ComfyUI /
+                        Desktop...) — hoặc điền D:\ComfyUI
+      API Base URL    : http://127.0.0.1:8188
+      File workflow   : để trống (tool tự tạo workflow_api.json)
+      Seed gốc        : 0
+      (Không cần tick "Bật" — tool tự bật khi thấy ComfyUI + model)
+      (Ô "Phong cách ảnh": giữ mặc định, hoặc sửa theo ý muốn)
+- File cấu hình gửi kèm đã gán sẵn Gemini (cho phần tóm tắt truyện) và
+  provider comfyui. Các ô API key (đang làm mờ) bỏ qua — KHÔNG cần.
+- Dán truyện → bấm "Bắt đầu".
+  * Tool tự mở ComfyUI nếu chưa chạy (chờ ~1–3 phút, log [comfyui] ...).
+  * Tool tự tạo workflow từ model trong models\checkpoints.
+  * Tool vẽ từng cảnh → lưu vào <thư mục truyện>\images\01.png, 02.png…
+  * Xong: bấm "⬇ Tải về MP4".
+- Nhớ XOÁ thư mục ảnh cũ (part_01\images\) nếu lần trước ra ảnh tạm màu
+  xanh/đỏ/tím/vàng (ảnh tạm có chữ "ANH TAM - chua co AI ve"), để tool vẽ mới.
+
+BƯỚC 5. Tốc độ tham khảo trên RTX 3050 6GB (SDXL 832x1216, 28 steps)
+- Khoảng 1–2,5 phút / ảnh. 26 cảnh → khoảng 30–60 phút / video.
+- Lần đầu chậm hơn do load model. Nên có ít nhất 16 GB RAM.
+- Nếu báo "out of memory" (CUDA OOM): đóng bớt app khác, hoặc giảm ảnh
+  xuống 768x1152 (sửa node EmptyLatentImage trong workflow_api.json).
+- Muốn nhanh 3–4 lần: dùng model Lightning/Turbo (steps 6–8).
+
+=========================================================================
+PHẦN B. LÀM TAY (tùy chọn — chỉ khi muốn tự dựng workflow riêng)
+=========================================================================
+B1. Dựng workflow tối thiểu trong ComfyUI:
   Load Checkpoint (SDXL)
-     ├─ CLIP Text Encode (positive)  ← câu tả cảnh (prompt tiếng Anh do tool tự điền)
-     ├─ CLIP Text Encode (negative)  ← có thể để "blurry, ugly, text, watermark"
-     ├─ Empty Latent Image            ← đặt 832 x 1216 (tỉ lệ dọc của SDXL)
-     ├─ KSampler                      ← steps 25–30, cfg 6–7, sampler euler / dpmpp_2m + normal
+     ├─ CLIP Text Encode (positive)  ← câu tả cảnh (prompt do tool tự điền)
+     ├─ CLIP Text Encode (negative)  ← "blurry, ugly, text, watermark"
+     ├─ Empty Latent Image            ← 832 x 1216 (tỉ lệ dọc của SDXL)
+     ├─ KSampler                      ← steps 28, cfg 6.5, dpmpp_2m / karras
      ├─ VAE Decode
      └─ Save Image
-- Bấm "Queue Prompt" (hoặc "Run") 1 lần cho chắc chạy ra ảnh.
-- Nếu máy yếu VRAM (vd 4 GB): giảm Empty Latent Image xuống 768 x 1152, giảm steps 20–25.
+B2. Xuất workflow dạng API:
+  Menu:  Workflow → Save (API Format)
+  (chưa thấy mục này: Settings → tick "Enable dev mode Options" rồi mở lại)
+  Lưu thành file, ví dụ:  D:\comfy\workflow_api.json
+  KHÔNG cần tự chèn {{PROMPT}} / {{SEED}} / {{PREFIX}}: tool tự gắn prompt
+  vào node CLIP Text Encode positive, seed vào KSampler, tên file Save Image.
+B3. Trong web tool: điền "File workflow" = D:\comfy\workflow_api.json và tick "Bật".
+  (Nếu đã có workflow riêng, tool dùng workflow của bạn, không ghi đè.)
 
-BƯỚC 5. Xuất workflow dạng API (file JSON)
-- Menu:  Workflow → Save (API Format)
-  (chưa thấy mục này: vào Settings → tick "Enable dev mode Options" rồi mở lại)
-- Lưu thành file, ví dụ:  D:\comfy\workflow_api.json
-- KHÔNG cần tự chèn {{PROMPT}} / {{SEED}} / {{PREFIX}}:
-  tool tự gắn prompt (tiếng Anh) vào node CLIP Text Encode positive,
-  seed vào node KSampler, tên file vào node Save Image.
+=========================================================================
+PHẦN C. LỖI THƯỜNG GẶP
+=========================================================================
+- Popup đỏ "KHONG TIM THAY file workflow ..." / "... File workflow dang trong":
+  bấm Bắt đầu mà tool không tự tạo được workflow → xem dòng log [comfyui].
+  Thường do: chưa có model trong models\checkpoints (xem BƯỚC 2), hoặc
+  "Thư mục ComfyUI" sai (điền D:\ComfyUI), hoặc bản portable thiếu lớp ComfyUI.
+- "ComfyUI chua co model nao trong models/checkpoints":
+  chưa chép file .safetensors vào đúng thư mục (hai lớp ComfyUI), hoặc file
+  tải lỗi/đổi tên sai. Chép lại rồi bấm Bắt đầu lại.
+- "Khong ket noi duoc ComfyUI tai http://127.0.0.1:8188":
+  tool không tìm thấy run_nvidia_gpu.bat để tự mở → mở tay
+  D:\ComfyUI\run_nvidia_gpu.bat, hoặc điền đúng "Thư mục ComfyUI".
+- Cửa sổ đen ComfyUI báo lỗi CUDA / sm_120 not supported / no kernel image:
+  card đời mới (Blackwell) với bản portable cũ → tải lại ComfyUI portable
+  bản release mới nhất.
+- Ảnh ra tô màu xanh/đỏ/tím/vàng có chữ "ANH TAM - chua co AI ve":
+  đó là ảnh TẠM, nghĩa là bước vẽ tranh chưa chạy — xem popup/log [ve tranh]
+  và xoá thư mục images cũ rồi chạy lại.
+- Hết bộ nhớ (out of memory): dùng bản portable NVIDIA (không dùng bản CPU),
+  giảm kích thước ảnh (768x1152), giảm steps, đóng ứng dụng khác.
+- Lỗi 429 / hết hạn mức: đây là lỗi Google Gemini ở phần TÓM TẮT TRUYỆN,
+  không liên quan ComfyUI. Tool tự chia cảnh tạm; bấm "Bắt đầu" lại sau vài phút.
+- Ảnh xấu / mờ / kỳ dị: đổi model (Juggernaut XL), sửa ô "Phong cách ảnh",
+  tăng steps lên 30–35 (chậm hơn).
 
-BƯỚC 6. Bật vẽ tranh trong giao diện web của tool
-- Nháy đúp:  MO_WEB_UI.bat  (hoặc mở PowerShell tại thư mục tool, chạy: python webui.py)
-- Vào mục "Vẽ tranh bằng AI" trong trang http://127.0.0.1:8686:
-    [x] Bật
-    Nguồn vẽ ảnh   : ComfyUI local (workflow SDXL)
-    API Base URL   : http://127.0.0.1:8188
-    File workflow  : D:\comfy\workflow_api.json
-    Seed gốc       : 0
-    (Ô "Phong cách ảnh": giữ mặc định, hoặc sửa theo ý muốn)
-- File cấu hình gửi kèm đã gán sẵn Gemini (cho phần tóm tắt truyện) và provider comfyui.
-  Các ô API key (đang làm mờ) bỏ qua — KHÔNG cần.
-
-BƯỚC 7. Chạy
-- Luôn mở ComfyUI trước (giữ cửa sổ đen), mở web tool, dán truyện, bấm "Bắt đầu".
-- Tool gọi ComfyUI cho từng cảnh → lưu vào <thư mục truyện>\images\01.png, 02.png…
-- Tốc độ tham khảo: RTX 3050 + SDXL 832x1216, 25 steps: khoảng 20–60 giây / ảnh.
-  26 cảnh → khoảng 10–25 phút.
-- Xong: bấm "⬇ Tải về MP4".
-
-LỖI THƯỜNG GẶP
-- "Chưa chọn file workflow ComfyUI" → chưa điền File workflow hoặc đường dẫn sai.
-- Lỗi 404 / không kết nối 127.0.0.1:8188 → ComfyUI chưa chạy hoặc cổng khác → chạy đúng file run_nvidia_gpu.bat.
-- Ảnh ra tối / không có tranh → kiểm tra model; thử Queue Prompt trong ComfyUI xem ra ảnh không.
-- Workflow lạ (không có placeholder) → tool tự gắn prompt/seed/prefix vào node KSampler/CLIPTextEncode/SaveImage;
-  vẫn lỗi sẽ báo rõ trong log.
-- Thiếu CUDA / hết bộ nhớ (out of memory) → dùng bản portable NVIDIA (không dùng bản CPU), giảm kích thước latent,
-  giảm steps, đóng ứng dụng khác.
-- Lỗi 429 / hết hạn mức → đây là lỗi Google Gemini ở phần tóm tắt truyện, không liên quan ComfyUI.
-  Tool tự chia cảnh tạm; bấm "Bắt đầu" lại sau vài phút.
-
-Muốn dùng lại API Gemini tạo ảnh: chọn Nguồn vẽ ảnh = Gemini image / Google Imagen, cần key có hạn mức (billing).
-Nếu không có, giữ nguyên ComfyUI local.
+Muốn dùng lại API Gemini tạo ảnh: chọn Nguồn vẽ ảnh = Gemini image / Google
+Imagen, cần key có hạn mức (billing). Nếu không có, giữ nguyên ComfyUI local.
